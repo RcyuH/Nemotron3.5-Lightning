@@ -70,6 +70,9 @@ class PrepConfig(StrictModel):
     pad_to_multiple_of: int = Field(default=1, ge=1)
     packing_buffer_tokens: int = Field(default=1048576, ge=16)
     packing_buffer_documents: int = Field(default=1024, ge=1)
+    num_workers: int = Field(default=1, ge=1)
+    max_in_flight: int | None = Field(default=None, ge=1)
+    max_in_flight_bytes: int = Field(default=64 * 1024 * 1024, ge=1)
     packs_per_shard: int = Field(default=128, ge=1)
     row_group_size: int = Field(default=4, ge=1)
     seed: int = 1234

@@ -10,7 +10,12 @@ This package constructs four natural-document subtypes from SWE-rebench V2 metad
 The final JSONL records contain exactly `id` and `text`. Provenance and UTF-8 byte loss spans are stored separately under `Data/auxiliary/provenance`.
 
 CPU tokenization and offline packing are now available through
-`python -m midtraining_data.prep` (or `midtraining-prep`). See
+`python -m midtraining_data.prep` (or `midtraining-prep`). From `Mid-training`,
+`python Code/scripts/prep.py run --config <config.yaml> --num-workers 16`
+enables multiprocessing for document tokenization and loss masking. Queue limits
+are configurable; packing remains ordered in the parent process. Resume still
+operates at completed-source granularity, so partition very large runs explicitly.
+See
 [DATA_PREP.md](DATA_PREP.md) for raw replay, complete agent trajectories,
 `text + auxiliary` inputs, the provisional Build/CI adapter, Bridge-compatible
 Parquet, validation, and source-level resume. Example configs:

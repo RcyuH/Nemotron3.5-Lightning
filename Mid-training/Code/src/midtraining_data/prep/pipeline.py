@@ -9,15 +9,18 @@ import random
 import shutil
 import sqlite3
 import tempfile
+import time
+from contextlib import closing
 from itertools import islice
 from pathlib import Path
 
 from ..utils import atomic_write_json
 from . import FORMAT_VERSION
-from .adapters import build_document, input_rows, records, sidecar_path
+from .adapters import input_rows, records, sidecar_path
 from .config import PrepConfig, SourceConfig
 from .masks import split_raw_document
 from .packing import PackedWriter, digest_json, model_slots, pack_buffer
+from .parallel import document_builder
 
 logger = logging.getLogger(__name__)
 
@@ -207,61 +210,69 @@ def _prepare_locked(cfg: PrepConfig, *, resume: bool) -> dict:
         atomic_write_json(run_path, {"fingerprint": fingerprint, **contract})
 
     results = []
-    for source in cfg.sources:
-        if not source.enabled:
-            continue
-        target = cfg.output / source.name
-        receipt_path = target / "receipt.json"
-        if receipt_path.exists():
-            receipt = json.loads(receipt_path.read_text())
-            if receipt["fingerprint"] != fingerprint:
-                raise ValueError(f"Receipt fingerprint mismatch: {target}")
-            verify_files(target, receipt)
-            logger.info("Resuming: verified completed source %s", source.name)
-        else:
-            if target.exists():
-                raise FileExistsError(f"Incomplete target without receipt: {target}")
-            stage = Path(
-                tempfile.mkdtemp(prefix=f".{source.name}.staging-", dir=cfg.output)
-            )
-            try:
-                stats = prepare_source(
-                    source, source_paths[source.name], stage, cfg, tokenizer, template
+    with document_builder(cfg, tokenizer, template) as builder:
+        for source in cfg.sources:
+            if not source.enabled:
+                continue
+            target = cfg.output / source.name
+            receipt_path = target / "receipt.json"
+            if receipt_path.exists():
+                receipt = json.loads(receipt_path.read_text())
+                if receipt["fingerprint"] != fingerprint:
+                    raise ValueError(f"Receipt fingerprint mismatch: {target}")
+                verify_files(target, receipt)
+                logger.info("Resuming: verified completed source %s", source.name)
+            else:
+                if target.exists():
+                    raise FileExistsError(
+                        f"Incomplete target without receipt: {target}"
+                    )
+                stage = Path(
+                    tempfile.mkdtemp(prefix=f".{source.name}.staging-", dir=cfg.output)
                 )
-                # Check inputs still have the size/mtime that was fingerprinted.
-                for source_input in inputs:
-                    if source_input["source"] == source.name:
-                        for f in source_input["files"]:
-                            stat = Path(f["path"]).stat()
-                            if (stat.st_size, stat.st_mtime_ns) != (
-                                f["bytes"],
-                                f["mtime_ns"],
-                            ):
-                                raise ValueError(
-                                    f"Input changed during processing: {f['path']}"
-                                )
-                receipt = {
-                    "source": source.name,
-                    "split": source.split,
-                    "weight": source.weight,
-                    "fingerprint": fingerprint,
-                    "stats": stats,
-                    "files": [
-                        {
-                            "name": p.name,
-                            "bytes": p.stat().st_size,
-                            "sha256": file_sha256(p),
-                        }
-                        for p in sorted(stage.iterdir())
-                        if p.is_file()
-                    ],
-                }
-                atomic_write_json(stage / "receipt.json", receipt)
-                stage.rename(target)
-            finally:
-                if stage.exists():
-                    shutil.rmtree(stage)
-        results.append(receipt)
+                try:
+                    stats = prepare_source(
+                        source,
+                        source_paths[source.name],
+                        stage,
+                        cfg,
+                        tokenizer,
+                        builder,
+                    )
+                    # Check inputs still have the size/mtime that was fingerprinted.
+                    for source_input in inputs:
+                        if source_input["source"] == source.name:
+                            for f in source_input["files"]:
+                                stat = Path(f["path"]).stat()
+                                if (stat.st_size, stat.st_mtime_ns) != (
+                                    f["bytes"],
+                                    f["mtime_ns"],
+                                ):
+                                    raise ValueError(
+                                        f"Input changed during processing: {f['path']}"
+                                    )
+                    receipt = {
+                        "source": source.name,
+                        "split": source.split,
+                        "weight": source.weight,
+                        "fingerprint": fingerprint,
+                        "stats": stats,
+                        "files": [
+                            {
+                                "name": p.name,
+                                "bytes": p.stat().st_size,
+                                "sha256": file_sha256(p),
+                            }
+                            for p in sorted(stage.iterdir())
+                            if p.is_file()
+                        ],
+                    }
+                    atomic_write_json(stage / "receipt.json", receipt)
+                    stage.rename(target)
+                finally:
+                    if stage.exists():
+                        shutil.rmtree(stage)
+            results.append(receipt)
     manifest = {
         "format_version": FORMAT_VERSION,
         "fingerprint": fingerprint,
@@ -308,8 +319,9 @@ def prepare_source(
     stage: Path,
     cfg: PrepConfig,
     tokenizer,
-    template: str,
+    builder,
 ) -> dict:
+    started = time.monotonic()
     stats = {
         "input_records": 0,
         "accepted_records": 0,
@@ -334,13 +346,14 @@ def prepare_source(
         buffer, buffered_tokens = [], 0
 
     try:
-        with (stage / "rejected.jsonl").open("w", encoding="utf-8") as rejected:
-            for row, meta, location in input_rows(source, paths):
+        with (
+            (stage / "rejected.jsonl").open("w", encoding="utf-8") as rejected,
+            closing(builder.documents(input_rows(source, paths), source)) as documents,
+        ):
+            for doc in documents:
+                location = {k: doc.provenance[k] for k in ("path", "row_index")}
                 stats["input_records"] += 1
                 try:
-                    doc = build_document(
-                        row, meta, location, source, tokenizer, template
-                    )
                     db.execute("INSERT INTO ids VALUES (?)", (doc.id,))
                 except Exception as exc:
                     raise ValueError(f"{source.name} {location}: {exc}") from exc
@@ -404,6 +417,15 @@ def prepare_source(
             stats.update(writer.close())
         if not stats["output_documents"] and not source.allow_empty:
             raise ValueError(f"Source {source.name} produced no trainable documents")
+        elapsed = time.monotonic() - started
+        logger.info(
+            "Finished %s: %d documents, %d model tokens in %.1fs (%.0f tokens/s)",
+            source.name,
+            stats["output_documents"],
+            writer.model_tokens,
+            elapsed,
+            writer.model_tokens / max(elapsed, 1e-9),
+        )
     finally:
         writer.close_shard()
         db.close()

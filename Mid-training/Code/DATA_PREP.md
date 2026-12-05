@@ -40,6 +40,63 @@ paths resolve relative to the YAML file. Inputs must be completed immutable shar
 Use `allow_empty: false` for real runs; the 8K inspection pilot allows empty sources
 because repository documents can all exceed 8K.
 
+## Multiprocessing on an offline CPU server
+
+Set these **top-level** YAML fields; no additional dependencies are needed:
+
+```yaml
+num_workers: 16
+max_in_flight: 32
+max_in_flight_bytes: 67108864  # 64 MiB of serialized inputs in submitted tasks
+```
+
+`num_workers` defaults to 1 (the original in-process path). Values above 1 use
+spawned worker processes for tokenization, UTF-8 loss-mask construction and chat
+rendering. `max_in_flight` defaults to twice `num_workers`; it bounds submitted
+documents whose results have not yet been consumed, including completed results
+waiting behind an earlier document. The byte budget defaults to 64 MiB. A single
+input larger than this budget runs alone; the reader may hold one lookahead input.
+This is **not a total RAM limit**: each worker has its own tokenizer and document
+working memory, and tokenized results, reader batches, packing buffers and Parquet
+row groups also use RAM. Lower worker count/queue limits for long documents.
+
+From `Mid-training`, with an existing `Code/configs/prep-server.yaml`:
+
+```bash
+mkdir -p logs
+export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
+"$PYTHON" -u Code/scripts/prep.py run \
+  --config Code/configs/prep-server.yaml \
+  --num-workers 16 \
+  > logs/prep-full.manifest.json 2> logs/prep-full.log
+```
+
+`--num-workers` overrides YAML; queue limits come from YAML. Use a local tokenizer
+directory with `local_files_only: true` as before. Workers load the tokenizer
+snapshot saved under the output directory with local-only loading; they never
+request model weights or download a tokenizer. A pool is reused across sources.
+Tokenizer/BLAS/OpenMP thread counts are restricted in workers to avoid multiplying
+native thread pools by the number of processes. Custom Python callers must put
+`prepare(...)` behind an `if __name__ == "__main__":` guard for spawn.
+
+Start with 8–16 workers if the server has enough cores and RAM, then measure on a
+representative subset. Adding workers does not promise linear speedup: input
+hashing/reading, duplicate-ID checking, packing and output writing remain in the
+parent process. Results are consumed in input order, so worker scheduling does
+not change token IDs, masks, seeded packing or provenance. One slow document can
+temporarily block consumption of later results; the queue remains bounded.
+Each completed source logs elapsed processing time and packed model tokens/s
+(excluding the earlier input hashing phase) to stderr for tuning.
+
+For a corpus around 50B tokens, first measure throughput, peak RAM and output disk
+usage on representative data. Use immutable, reasonably sized input partitions
+and separate run/output directories for independent jobs. **Resume remains at
+completed-source granularity**; a failed source restarts from its beginning. This
+change does not add distributed processing or checkpoints within a source. Do not
+run multiple writers against the same output directory. Worker/queue settings
+are part of the run fingerprint: changing them (or upgrading from the older prep
+implementation) requires a new output directory, rather than resuming old output.
+
 ## Supported inputs
 
 All sources accept local JSONL, gzipped JSONL, or Parquet files/globs. Directory
@@ -260,11 +317,11 @@ validated. Those belong to the deferred training work.
 ## Tests
 
 ```bash
-PYTHONPATH=src /Users/rcyuh/code/base_venv/bin/python -m pytest tests/test_prep.py -q
+PYTHONPATH=src /Users/rcyuh/code/base_venv/bin/python -m pytest tests/test_prep.py tests/test_prep_parallel.py -q
 
 # Include real-Base-tokenizer integration checks without network access:
 MIDTRAINING_TEST_TOKENIZER="$PWD/../Data/prepared/pilot-8k-v1/tokenizer" \
-  PYTHONPATH=src /Users/rcyuh/code/base_venv/bin/python -m pytest tests/test_prep.py -q
+  PYTHONPATH=src /Users/rcyuh/code/base_venv/bin/python -m pytest tests/test_prep.py tests/test_prep_parallel.py -q
 ```
 
 Tests cover Unicode spans, boundary-straddling tokens, complete multi-turn/tool
@@ -273,6 +330,15 @@ determinism, all source formats, resume, corrupted output, bad sidecars, duplica
 IDs, exclusive output locking, oversize behavior, and the real Bridge CPU collator.
 The collator test extracts its checked-in Python methods to avoid importing the
 entire CUDA dependency graph; it skips without PyTorch or the adjacent checkout.
+Multiprocessing checks cover identical output artifacts at 1 and 2 workers across
+all formats, bounded input submission, oversized queue entries, cancellation,
+worker exceptions, duplicate IDs, oversize policies and environment restoration.
+
+Multiprocessing verification: 32 prep tests passed with the local Base tokenizer.
+A separate offline CLI smoke test using `scripts/prep.py --num-workers 2` (under
+the `run` subcommand), the real Base tokenizer and 8 chat records passed run,
+validation and resume. These are correctness checks, not a 50B-token throughput
+or capacity benchmark.
 
 ## Verification performed on 2026-12-05
 

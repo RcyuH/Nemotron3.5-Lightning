@@ -5,7 +5,7 @@ import json
 import logging
 from pathlib import Path
 
-from .config import load_prep_config
+from .config import PrepConfig, load_prep_config
 from .pipeline import prepare
 from .validation import inspect_pack, validate_prepared
 
@@ -17,6 +17,9 @@ def main():
     subs = parser.add_subparsers(dest="command", required=True)
     run = subs.add_parser("run")
     run.add_argument("--config", required=True, type=Path)
+    run.add_argument(
+        "--num-workers", type=int, help="Override CPU document workers in YAML"
+    )
     run.add_argument(
         "--resume",
         action="store_true",
@@ -34,7 +37,14 @@ def main():
         level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s"
     )
     if args.command == "run":
-        result = prepare(load_prep_config(args.config), resume=args.resume)
+        cfg = load_prep_config(args.config)
+        if args.num_workers is not None:
+            if args.num_workers < 1:
+                parser.error("num-workers must be positive")
+            cfg = PrepConfig.model_validate(
+                {**cfg.model_dump(), "num_workers": args.num_workers}
+            )
+        result = prepare(cfg, resume=args.resume)
     elif args.command == "validate":
         result = validate_prepared(args.output)
     else:

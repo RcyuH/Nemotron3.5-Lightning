@@ -190,9 +190,10 @@ def test_huggingface_template_provenance_and_exact_patch(tmp_path):
     assert hashlib.sha256(patched).hexdigest() == provenance["patched_sha256"]
     assert patched.count(b"{%- generation %}") == 1
     assert patched.count(b"{%- endgeneration %}") == 1
-    assert patched.replace(b"{%- generation %}", b"").replace(
-        b"{%- endgeneration %}", b""
-    ) == original
+    assert (
+        patched.replace(b"{%- generation %}", b"").replace(b"{%- endgeneration %}", b"")
+        == original
+    )
     assert template_text(config(tmp_path)) == patched.decode("utf-8")
 
 
@@ -254,8 +255,9 @@ def test_pack_deterministic_and_lossless(tmp_path):
     assert sorted(x for pack in result() for x in pack) == sorted(d.id for d in docs)
 
 
-def test_pipeline_roundtrip_resume_and_corruption(tmp_path, tokenizer):
-    cfg = config(tmp_path)
+@pytest.mark.parametrize("num_workers", [1, 2])
+def test_pipeline_roundtrip_resume_and_corruption(tmp_path, tokenizer, num_workers):
+    cfg = config(tmp_path, num_workers=num_workers, max_in_flight=3)
     write_jsonl(
         tmp_path / "raw.jsonl",
         [{"id": f"r{i}", "text": "Hello Việt Nam " * 20} for i in range(12)],
@@ -318,6 +320,20 @@ def test_pipeline_roundtrip_resume_and_corruption(tmp_path, tokenizer):
     preview = inspect_pack(cfg.output, "masked", max_tokens=100)
     assert preview["preview"][0]["target_preview"]
     assert prepare(cfg, resume=True) == manifest
+    if num_workers > 1:
+        serial = cfg.model_copy(
+            update={"output": tmp_path / "serial", "num_workers": 1}
+        )
+        reference = prepare(serial)
+        assert manifest["sources"] == reference["sources"]
+        # Ordered token IDs, masks, packs and provenance are unchanged across workers.
+        for src in cfg.sources:
+            for path in (cfg.output / src.name).iterdir():
+                if path.name != "receipt.json":
+                    assert (
+                        path.read_bytes()
+                        == (serial.output / src.name / path.name).read_bytes()
+                    )
     with pytest.raises(FileExistsError, match="already"):
         prepare(cfg)
     cfg.seed += 1
@@ -331,9 +347,10 @@ def test_pipeline_roundtrip_resume_and_corruption(tmp_path, tokenizer):
         validate_prepared(cfg.output)
 
 
-def test_oversize_error_drop_and_split(tmp_path, tokenizer):
+@pytest.mark.parametrize("num_workers", [1, 2])
+def test_oversize_error_drop_and_split(tmp_path, tokenizer, num_workers):
     write_jsonl(tmp_path / "raw.jsonl", [{"id": "big", "text": "raw input " * 300}])
-    cfg = config(tmp_path)
+    cfg = config(tmp_path, num_workers=num_workers, max_in_flight_bytes=1)
     cfg.sequence_length = 32
     with pytest.raises(ValueError, match="exceed capacity"):
         prepare(cfg)
@@ -352,8 +369,9 @@ def test_oversize_error_drop_and_split(tmp_path, tokenizer):
     )
 
 
-def test_bad_sidecar_fails_before_publishing(tmp_path, tokenizer):
-    cfg = config(tmp_path)
+@pytest.mark.parametrize("num_workers", [1, 2])
+def test_bad_sidecar_fails_before_publishing(tmp_path, tokenizer, num_workers):
+    cfg = config(tmp_path, num_workers=num_workers)
     root, aux = tmp_path / "final", tmp_path / "aux"
     write_jsonl(root / "x.jsonl", [{"id": "a", "text": "text"}])
     write_jsonl(aux / "provenance/x.jsonl", [{"id": "a", "text_sha256": "bad"}])
@@ -369,10 +387,15 @@ def test_bad_sidecar_fails_before_publishing(tmp_path, tokenizer):
     with pytest.raises(ValueError, match="checksum"):
         prepare(cfg)
     assert not (cfg.output / "masked").exists()
+    assert not (cfg.output / ".prep.lock").exists()
+    assert not list(cfg.output.glob(".*.staging-*"))
 
 
-def test_duplicate_ids_fail_and_output_lock_is_respected(tmp_path, tokenizer):
-    cfg = config(tmp_path)
+@pytest.mark.parametrize("num_workers", [1, 2])
+def test_duplicate_ids_fail_and_output_lock_is_respected(
+    tmp_path, tokenizer, num_workers
+):
+    cfg = config(tmp_path, num_workers=num_workers)
     write_jsonl(
         tmp_path / "raw.jsonl",
         [{"id": "same", "text": "one"}, {"id": "same", "text": "two"}],
