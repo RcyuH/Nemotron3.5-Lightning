@@ -15,6 +15,10 @@ CPU tokenization and offline packing are now available through
 enables multiprocessing for document tokenization and loss masking. Queue limits
 are configurable; packing remains ordered in the parent process. Resume still
 operates at completed-source granularity, so partition very large runs explicitly.
+Sample failures now default to `sample_error_policy: skip`: they are logged and
+recorded in each source's `rejected.jsonl`, while good samples continue through
+prep. Set `sample_error_policy: raise` for fail-fast debugging. Infrastructure
+errors still abort the run.
 See
 [DATA_PREP.md](DATA_PREP.md) for raw replay, complete agent trajectories,
 `text + auxiliary` inputs, the provisional Build/CI adapter, Bridge-compatible

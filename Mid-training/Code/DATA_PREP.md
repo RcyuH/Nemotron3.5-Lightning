@@ -99,6 +99,49 @@ implementation) requires a new output directory, rather than resuming old output
 
 ## Supported inputs
 
+### Sample error policy
+
+The default is now **log, reject and continue**, for both single-process and
+multiprocessing runs. No new CLI argument is required. The top-level YAML switch is:
+
+```yaml
+sample_error_policy: skip  # default; use raise for fail-fast debugging
+```
+
+Malformed/blank/non-object JSONL records, invalid UTF-8 lines, invalid text/chat/
+tool-call fields, bad spans, sidecar ID/checksum/row-count mismatches and duplicate
+IDs are recorded in `<output>/<source>/rejected.jsonl`. Each sample error includes
+`id` when available, `source_name`, input `path`, zero-based `row_index`, `reason`,
+`error_type` and `error` (message capped at 2,000 characters). The parent also emits
+an ERROR log. The failed sample is not retried or included in packs. Worker results
+and rejection records retain input order. Duplicate IDs keep the first document
+that reached the ID check; subsequent occurrences are rejected.
+
+JSONL errors preserve one slot per physical line, including blank lines, before
+pairing with auxiliary records. A bad row consumes its paired sidecar; no search,
+guessing or positional shifting is used to recover alignment. Missing/extra
+sidecar rows are rejected individually; subsequent pairs still require matching
+IDs and text checksums. This also applies to gzipped JSONL when the gzip stream is
+readable. Corrupt gzip streams or Parquet files are file-level errors and abort.
+
+`oversize: error` raises a sample error: under `skip` it is logged and rejected;
+under `raise` it stops the run. Explicit `drop` and raw-text `split_raw` keep their
+existing behavior. `dropped_errors` counts sample errors in receipt/manifest stats;
+`dropped_duplicate_ids` and oversized errors are also included in their respective
+category counters, so these counters must not simply be summed.
+
+A source left with no documents after sample errors publishes an empty receipt
+and a warning, allowing later sources to proceed even if `allow_empty` is false.
+Exclude such zero-document sources when configuring the training blend.
+`allow_empty` still controls error-free sources with no trainable documents.
+
+Configuration/tokenizer-loading failures, unreadable or missing files, output/DB
+I/O errors, memory exhaustion, worker-process death, changed inputs and packing
+invariant failures remain fatal. Output validation remains strict; it never skips
+corrupted prepared records. Code/policy changes require a new output directory.
+
+### Formats
+
 All sources accept local JSONL, gzipped JSONL, or Parquet files/globs. Directory
 globs are sorted deterministically. Dataset downloading is a separate step.
 
@@ -150,7 +193,8 @@ is not supported by this first implementation; raw JSONL/Parquet is supported.
 For `final_root/<relative>.jsonl`, the sidecar is
 `auxiliary_root/provenance/<relative>.jsonl`. The existing generator writes records
 in matching order. Prep streams the two files together and verifies each ID and
-text SHA-256; **reordered/missing/extra rows are errors**, not silently joined.
+text SHA-256; **reordered/missing/extra rows are sample errors** handled by
+`sample_error_policy`, never silently joined.
 Pilot `max_records` intentionally checks only the selected prefix.
 
 Span offsets are `[start, end)` UTF-8 byte offsets in the decoded `text`, not JSON
@@ -189,9 +233,9 @@ Reference patches in metadata are never inserted into the conversation.
 Tool schemas may be dictionaries or JSON-encoded strings. Tool argument strings
 are decoded to objects before rendering. Outstanding tool-call IDs are checked.
 When a published dataset omits a response ID, an unambiguous single outstanding
-call (or unique matching tool name) is allowed; ambiguous/orphan responses fail.
+call (or unique matching tool name) is allowed; ambiguous/orphan responses are rejected.
 Only text messages are supported. Multimodal content, unfinished tool interactions
-and trajectories not ending in an assistant completion fail explicitly.
+and trajectories not ending in an assistant completion produce explicit sample errors.
 
 Message sources do not append an extra EOS by default: the template owns its
 delimiters. Text sources append the tokenizer's EOS unless already present. Its
@@ -333,6 +377,13 @@ entire CUDA dependency graph; it skips without PyTorch or the adjacent checkout.
 Multiprocessing checks cover identical output artifacts at 1 and 2 workers across
 all formats, bounded input submission, oversized queue entries, cancellation,
 worker exceptions, duplicate IDs, oversize policies and environment restoration.
+
+After adding sample-error skipping, 41 prep tests passed with the local Base
+tokenizer. Added coverage includes malformed JSON/UTF-8, blank rows, sidecar
+alignment, duplicate/oversized samples, invalid chats/CI spans, fully rejected
+sources, serial/parallel rejection parity and strict-mode fallback. Memory/I/O
+failures and broken worker pools are verified to propagate rather than becoming
+sample rejections.
 
 Multiprocessing verification: 32 prep tests passed with the local Base tokenizer.
 A separate offline CLI smoke test using `scripts/prep.py --num-workers 2` (under

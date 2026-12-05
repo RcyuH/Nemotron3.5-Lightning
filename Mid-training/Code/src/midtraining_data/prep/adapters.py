@@ -10,22 +10,30 @@ from pathlib import Path
 import pyarrow.parquet as pq
 
 from .config import SourceConfig
+from .errors import InvalidRecord
 from .masks import TokenDocument, append_eos, tokenize_text
 
 
-def records(path: Path):
+def records(path: Path, *, skip_errors: bool = False):
     if path.suffix in (".parquet", ".pq"):
         for batch in pq.ParquetFile(path).iter_batches(batch_size=32):
             yield from batch.to_pylist()
     else:
         opener = gzip.open if path.suffix == ".gz" else open
-        with opener(path, "rt", encoding="utf-8") as stream:
+        with opener(path, "rb") as stream:
             for line in stream:
-                if not line.strip():
-                    raise ValueError(f"Blank JSONL record in {path}")
-                row = json.loads(line)
-                if not isinstance(row, dict):
-                    raise ValueError(f"Expected an object in {path}")
+                try:
+                    if not line.strip():
+                        raise ValueError(f"Blank JSONL record in {path}")
+                    row = json.loads(line.decode("utf-8"))
+                    if not isinstance(row, dict):
+                        raise ValueError(f"Expected an object in {path}")
+                except (ValueError, UnicodeError) as exc:
+                    if not skip_errors:
+                        raise
+                    # Preserve one slot per physical line, including blank/bad
+                    # lines, so an auxiliary sidecar never slides to another row.
+                    row = InvalidRecord(type(exc).__name__, str(exc)[:2000])
                 yield row
 
 
@@ -34,19 +42,28 @@ def sidecar_path(source: SourceConfig, path: Path) -> Path:
     return source.auxiliary_root / "provenance" / path.relative_to(source.final_root)
 
 
-def input_rows(source: SourceConfig, paths: list[Path]):
+def input_rows(source: SourceConfig, paths: list[Path], *, skip_errors: bool = False):
     count = 0
     for path in paths:
         pairs = (
-            zip_longest(records(path), records(sidecar_path(source, path)))
+            zip_longest(
+                records(path, skip_errors=skip_errors),
+                records(sidecar_path(source, path), skip_errors=skip_errors),
+            )
             if source.format == "masked_text"
-            else ((row, None) for row in records(path))
+            else ((row, None) for row in records(path, skip_errors=skip_errors))
         )
         if source.max_records is not None:
             pairs = islice(pairs, max(0, source.max_records - count))
         for row_index, (row, meta) in enumerate(pairs):
             if row is None or (source.format == "masked_text" and meta is None):
-                raise ValueError(f"Text/sidecar row count mismatch: {path}")
+                message = f"Text/sidecar row count mismatch: {path}"
+                if not skip_errors:
+                    raise ValueError(message)
+                if row is None:
+                    row = InvalidRecord("ValueError", message)
+                else:
+                    meta = InvalidRecord("ValueError", message)
             count += 1
             yield row, meta, {"path": str(path), "row_index": row_index}
         if source.max_records is not None and count >= source.max_records:

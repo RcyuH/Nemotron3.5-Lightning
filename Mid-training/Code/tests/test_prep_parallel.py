@@ -110,3 +110,32 @@ def test_worker_environment_restored_on_error(tmp_path, monkeypatch):
             raise RuntimeError("test")
     assert os.environ["TOKENIZERS_PARALLELISM"] == "true"
     assert "RAYON_NUM_THREADS" not in os.environ
+
+
+@pytest.mark.parametrize(
+    "exception", [MemoryError("memory exhausted"), OSError("disk error")]
+)
+def test_system_errors_are_never_sample_rejections(monkeypatch, exception):
+    from midtraining_data.prep import parallel
+    from midtraining_data.prep.config import SourceConfig
+
+    def broken(*args):
+        raise exception
+
+    monkeypatch.setattr(parallel, "build_document", broken)
+    source = SourceConfig(name="raw", format="raw_text", paths=["unused"])
+    with pytest.raises(type(exception)):
+        parallel._build({"id": "x"}, None, {}, source, None, "")
+
+
+def test_worker_crash_is_not_silently_skipped():
+    from concurrent.futures.process import BrokenProcessPool
+
+    class Executor:
+        def submit(self, *args):
+            future = Future()
+            future.set_exception(BrokenProcessPool("worker died"))
+            return future
+
+    with pytest.raises(BrokenProcessPool):
+        list(_ordered_results(Executor(), iter([b"a"]), max_count=1, max_bytes=10))

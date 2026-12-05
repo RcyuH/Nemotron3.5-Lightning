@@ -350,7 +350,12 @@ def test_pipeline_roundtrip_resume_and_corruption(tmp_path, tokenizer, num_worke
 @pytest.mark.parametrize("num_workers", [1, 2])
 def test_oversize_error_drop_and_split(tmp_path, tokenizer, num_workers):
     write_jsonl(tmp_path / "raw.jsonl", [{"id": "big", "text": "raw input " * 300}])
-    cfg = config(tmp_path, num_workers=num_workers, max_in_flight_bytes=1)
+    cfg = config(
+        tmp_path,
+        num_workers=num_workers,
+        max_in_flight_bytes=1,
+        sample_error_policy="raise",
+    )
     cfg.sequence_length = 32
     with pytest.raises(ValueError, match="exceed capacity"):
         prepare(cfg)
@@ -371,7 +376,7 @@ def test_oversize_error_drop_and_split(tmp_path, tokenizer, num_workers):
 
 @pytest.mark.parametrize("num_workers", [1, 2])
 def test_bad_sidecar_fails_before_publishing(tmp_path, tokenizer, num_workers):
-    cfg = config(tmp_path, num_workers=num_workers)
+    cfg = config(tmp_path, num_workers=num_workers, sample_error_policy="raise")
     root, aux = tmp_path / "final", tmp_path / "aux"
     write_jsonl(root / "x.jsonl", [{"id": "a", "text": "text"}])
     write_jsonl(aux / "provenance/x.jsonl", [{"id": "a", "text_sha256": "bad"}])
@@ -395,7 +400,7 @@ def test_bad_sidecar_fails_before_publishing(tmp_path, tokenizer, num_workers):
 def test_duplicate_ids_fail_and_output_lock_is_respected(
     tmp_path, tokenizer, num_workers
 ):
-    cfg = config(tmp_path, num_workers=num_workers)
+    cfg = config(tmp_path, num_workers=num_workers, sample_error_policy="raise")
     write_jsonl(
         tmp_path / "raw.jsonl",
         [{"id": "same", "text": "one"}, {"id": "same", "text": "two"}],
@@ -418,6 +423,154 @@ def test_model_slot_budget_not_unshifted_storage_length(tmp_path):
     assert len(packs) == 1
     row, metadata = materialize(packs[0], cfg, eos_id=2)
     assert len(row["input_ids"]) == 18 and metadata["model_slots"] == 16
+
+
+@pytest.mark.parametrize("num_workers", [1, 2])
+def test_skip_bad_samples_and_preserve_good_records(tmp_path, tokenizer, num_workers):
+    cfg = config(tmp_path, num_workers=num_workers)
+    raw = tmp_path / "raw.jsonl"
+    raw.write_bytes(
+        b'{"id":"good1","text":"Hello"}\n'
+        b"not json\n\n[]\n\xff\n"
+        b'{"id":"bad-text","text":42}\n'
+        b'{"id":"good1","text":"duplicate"}\n'
+        + (json.dumps({"id": "big", "text": "x " * 1000}) + "\n").encode()
+        + b'{"id":"good2","text":"world"}\n'
+    )
+    # Pilot inventory must count malformed lines without failing before prep.
+    cfg.sources[0].max_records = 9
+    manifest = prepare(cfg)
+    stats = manifest["sources"][0]["stats"]
+    assert stats["input_records"] == 9
+    assert stats["accepted_records"] == 2
+    assert stats["dropped_errors"] == 7
+    assert stats["dropped_duplicate_ids"] == 1
+    assert stats["dropped_oversize"] == 1
+    assert validate_prepared(cfg.output)["documents"] == 2
+    rejected = [
+        json.loads(line)
+        for line in (cfg.output / "raw/rejected.jsonl").read_text().splitlines()
+    ]
+    assert [r["row_index"] for r in rejected] == list(range(1, 8))
+    assert all(r["error_type"] and r["error"] for r in rejected)
+    assert prepare(cfg, resume=True) == manifest
+    if num_workers == 2:
+        serial = cfg.model_copy(
+            update={"output": tmp_path / "serial", "num_workers": 1}
+        )
+        assert prepare(serial)["sources"] == manifest["sources"]
+        for path in (cfg.output / "raw").iterdir():
+            if path.name != "receipt.json":
+                assert (
+                    path.read_bytes()
+                    == (serial.output / "raw" / path.name).read_bytes()
+                )
+
+
+@pytest.mark.parametrize("num_workers", [1, 2])
+def test_skip_sidecar_and_chat_errors_without_shifting_rows(
+    tmp_path, tokenizer, num_workers
+):
+    cfg = config(tmp_path, num_workers=num_workers)
+    root, aux = tmp_path / "final", tmp_path / "aux"
+    rows = [{"id": str(i), "text": "Answer"} for i in range(6)]
+    write_jsonl(root / "data.jsonl", rows)
+    sidecars = [
+        {
+            "id": str(i),
+            "text_sha256": hashlib.sha256(b"Answer").hexdigest(),
+            "loss_spans": [{"start": 0, "end": 6, "loss": True}],
+        }
+        for i in range(6)
+    ]
+    sidecars[2]["text_sha256"] = "incorrect"
+    sidecars[3]["loss_spans"][0]["end"] = 3
+    path = aux / "provenance/data.jsonl"
+    write_jsonl(path, sidecars[:5])  # missing last sidecar
+    lines = path.read_text().splitlines()
+    lines[1] = "broken JSON"
+    path.write_text("\n".join(lines) + "\n")
+    # A bad main-data row consumes its paired sidecar as well.
+    write_jsonl(root / "extra.jsonl", [{"id": "extra", "text": "Answer"}])
+    (root / "extra.jsonl").write_bytes(
+        b"broken JSON\n" + (root / "extra.jsonl").read_bytes()
+    )
+    write_jsonl(
+        aux / "provenance/extra.jsonl",
+        [sidecars[0], dict(sidecars[0], id="extra"), sidecars[0]],
+    )
+    write_jsonl(
+        tmp_path / "chat.jsonl",
+        [
+            {"id": "bad-chat", "messages": [{"role": "user", "content": "unfinished"}]},
+            {
+                "id": "ok-chat",
+                "messages": [
+                    {"role": "user", "content": "Hi"},
+                    {"role": "assistant", "content": "Hello"},
+                ],
+            },
+        ],
+    )
+    write_jsonl(
+        tmp_path / "ci.jsonl",
+        [
+            {"id": "bad-ci", "text": "log"},
+            {
+                "id": "ok-ci",
+                "text": "log",
+                "loss_spans": [{"start": 0, "end": 3, "loss": True}],
+            },
+        ],
+    )
+    cfg.sources = [
+        SourceConfig(
+            name="masked",
+            format="masked_text",
+            paths=[str(root / "*.jsonl")],
+            final_root=root,
+            auxiliary_root=aux,
+        ),
+        SourceConfig(
+            name="chat", format="messages", paths=[str(tmp_path / "chat.jsonl")]
+        ),
+        SourceConfig(
+            name="ci",
+            format="build_ci_logs",
+            paths=[str(tmp_path / "ci.jsonl")],
+            log_loss_policy="explicit_spans",
+        ),
+    ]
+    manifest = prepare(cfg)
+    assert [s["stats"]["dropped_errors"] for s in manifest["sources"]] == [6, 1, 1]
+    assert validate_prepared(cfg.output)["documents"] == 5
+    entries = [
+        json.loads(line)
+        for p in (cfg.output / "masked").glob("*.provenance.jsonl")
+        for line in p.read_text().splitlines()
+    ]
+    assert sorted(d["id"] for p in entries for d in p["documents"]) == [
+        "0",
+        "4",
+        "extra",
+    ]
+
+
+@pytest.mark.parametrize("num_workers", [1, 2])
+def test_all_bad_source_does_not_stop_following_source(
+    tmp_path, tokenizer, num_workers
+):
+    cfg = config(tmp_path, num_workers=num_workers)
+    write_jsonl(tmp_path / "raw.jsonl", [{"id": "broken", "text": None}])
+    write_jsonl(tmp_path / "good.jsonl", [{"id": "ok", "text": "Hello"}])
+    cfg.sources.append(
+        SourceConfig(
+            name="good", format="raw_text", paths=[str(tmp_path / "good.jsonl")]
+        )
+    )
+    manifest = prepare(cfg)
+    assert manifest["sources"][0]["stats"]["dropped_errors"] == 1
+    assert validate_prepared(cfg.output)["documents"] == 1
 
 
 def test_log_policy_and_structured_oversize_are_explicit():

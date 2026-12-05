@@ -18,6 +18,7 @@ from ..utils import atomic_write_json
 from . import FORMAT_VERSION
 from .adapters import input_rows, records, sidecar_path
 from .config import PrepConfig, SourceConfig
+from .errors import SampleFailure
 from .masks import split_raw_document
 from .packing import PackedWriter, digest_json, model_slots, pack_buffer
 from .parallel import document_builder
@@ -162,7 +163,13 @@ def _prepare_locked(cfg: PrepConfig, *, resume: bool) -> dict:
             selected, remaining = [], source.max_records
             for path in paths:
                 selected.append(path)
-                remaining -= sum(1 for _ in islice(records(path), remaining))
+                remaining -= sum(
+                    1
+                    for _ in islice(
+                        records(path, skip_errors=cfg.sample_error_policy == "skip"),
+                        remaining,
+                    )
+                )
                 if remaining <= 0:
                     break
             paths = selected
@@ -328,6 +335,8 @@ def prepare_source(
         "output_documents": 0,
         "dropped_oversize": 0,
         "dropped_no_targets": 0,
+        "dropped_errors": 0,
+        "dropped_duplicate_ids": 0,
         "split_records": 0,
         "boundary_masked_tokens": 0,
         "zero_offset_tokens": 0,
@@ -348,15 +357,55 @@ def prepare_source(
     try:
         with (
             (stage / "rejected.jsonl").open("w", encoding="utf-8") as rejected,
-            closing(builder.documents(input_rows(source, paths), source)) as documents,
+            closing(
+                builder.documents(
+                    input_rows(
+                        source, paths, skip_errors=cfg.sample_error_policy == "skip"
+                    ),
+                    source,
+                )
+            ) as documents,
         ):
+
+            def reject_error(record):
+                if cfg.sample_error_policy == "raise":
+                    raise ValueError(
+                        f"{source.name} {record.get('path')} row {record.get('row_index')}: "
+                        f"{record['error_type']}: {record['error']}"
+                    )
+                stats["dropped_errors"] += 1
+                rejected.write(json.dumps(record, ensure_ascii=False) + "\n")
+                logger.error(
+                    "Skipping sample source=%s id=%s path=%s row=%s: %s: %s",
+                    source.name,
+                    record.get("id"),
+                    record.get("path"),
+                    record.get("row_index"),
+                    record["error_type"],
+                    record["error"],
+                )
+
             for doc in documents:
-                location = {k: doc.provenance[k] for k in ("path", "row_index")}
                 stats["input_records"] += 1
+                if isinstance(doc, SampleFailure):
+                    reject_error(doc.record)
+                    continue
+                location = {k: doc.provenance[k] for k in ("path", "row_index")}
                 try:
                     db.execute("INSERT INTO ids VALUES (?)", (doc.id,))
-                except Exception as exc:
-                    raise ValueError(f"{source.name} {location}: {exc}") from exc
+                except sqlite3.IntegrityError as exc:
+                    reject_error(
+                        {
+                            "id": doc.id,
+                            "source_name": source.name,
+                            **location,
+                            "reason": "duplicate_id",
+                            "error_type": type(exc).__name__,
+                            "error": str(exc),
+                        }
+                    )
+                    stats["dropped_duplicate_ids"] += 1
+                    continue
                 for key in ("boundary_masked_tokens", "zero_offset_tokens"):
                     stats[key] += doc.provenance.get(key, 0)
                 if len(doc.input_ids) < 2 or not any(doc.token_mask[1:]):
@@ -370,9 +419,19 @@ def prepare_source(
                     continue
                 if model_slots(doc, cfg.alignment) > cfg.sequence_length:
                     if source.oversize == "error":
-                        raise ValueError(
-                            f"{source.name}/{doc.id}: {len(doc.input_ids)} tokens exceed capacity; choose a larger sequence length or explicit oversize policy"
+                        reject_error(
+                            {
+                                "id": doc.id,
+                                "source_name": source.name,
+                                **location,
+                                "reason": "oversize",
+                                "error_type": "ValueError",
+                                "error": f"{len(doc.input_ids)} tokens exceed capacity {cfg.sequence_length}",
+                                "tokens": len(doc.input_ids),
+                            }
                         )
+                        stats["dropped_oversize"] += 1
+                        continue
                     if source.oversize == "drop":
                         stats["dropped_oversize"] += 1
                         rejected.write(
@@ -416,7 +475,15 @@ def prepare_source(
             flush()
             stats.update(writer.close())
         if not stats["output_documents"] and not source.allow_empty:
-            raise ValueError(f"Source {source.name} produced no trainable documents")
+            if cfg.sample_error_policy == "skip" and stats["dropped_errors"]:
+                logger.warning(
+                    "Source %s has no trainable documents after sample errors; publishing an empty receipt",
+                    source.name,
+                )
+            else:
+                raise ValueError(
+                    f"Source {source.name} produced no trainable documents"
+                )
         elapsed = time.monotonic() - started
         logger.info(
             "Finished %s: %d documents, %d model tokens in %.1fs (%.0f tokens/s)",

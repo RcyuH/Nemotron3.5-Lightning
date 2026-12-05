@@ -12,6 +12,7 @@ import os
 import pickle
 
 from .adapters import build_document
+from .errors import InvalidRecord, SampleFailure, failure
 from .masks import TokenDocument
 
 logger = logging.getLogger(__name__)
@@ -30,15 +31,22 @@ def _initialize_worker(tokenizer_path: str, template: str):
 
 
 def _build(row, meta, location, source, tokenizer, template):
+    for value in (row, meta):
+        if isinstance(value, InvalidRecord):
+            return failure(row, source, location, value.error_type, value.message)
     try:
         return build_document(row, meta, location, source, tokenizer, template)
+    except (MemoryError, OSError):
+        raise
     except Exception as exc:
-        raise ValueError(f"{source.name} {location}: {exc}") from exc
+        return failure(row, source, location, type(exc).__name__, str(exc))
 
 
 def _worker(payload: bytes):
     row, meta, location, source = pickle.loads(payload)
     doc = _build(row, meta, location, source, _tokenizer, _template)
+    if isinstance(doc, SampleFailure):
+        return doc
     # Compact IPC/results waiting behind an earlier long document. Convert back
     # to the existing list contract only when the parent consumes this result.
     return doc.id, array("q", doc.input_ids), bytes(doc.token_mask), doc.provenance
@@ -107,8 +115,12 @@ class DocumentBuilder:
             max_bytes=self.cfg.max_in_flight_bytes,
         )
         try:
-            for doc_id, ids, mask, provenance in results:
-                yield TokenDocument(doc_id, ids.tolist(), list(mask), provenance)
+            for result in results:
+                if isinstance(result, SampleFailure):
+                    yield result
+                else:
+                    doc_id, ids, mask, provenance = result
+                    yield TokenDocument(doc_id, ids.tolist(), list(mask), provenance)
         finally:
             results.close()
 

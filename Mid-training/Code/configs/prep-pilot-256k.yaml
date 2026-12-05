@@ -5,6 +5,7 @@ tokenizer:
   revision: 434456c9a6753f29d24e23c95d622aaf17111b3b
 sequence_length: 262144
 num_workers: 1 # Start conservatively for long documents; tune to available RAM.
+sample_error_policy: skip # Log/reject bad samples and continue; "raise" for debugging.
 max_in_flight: null # null = 2 * num_workers
 max_in_flight_bytes: 67108864 # Serialized input budget, not total RAM.
 context_parallel_size: 2
