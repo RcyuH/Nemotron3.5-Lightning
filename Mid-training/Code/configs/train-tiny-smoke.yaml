@@ -1,0 +1,22 @@
+# Random tiny GPT, NOT Nemotron. Tests packed loading / masks / save-resume.
+output: ../../Data/training/tiny-smoke
+mode: tiny_smoke
+mtp_layers: 0
+freeze_router: true
+train_iters: 4
+global_batch_size: 2
+warmup_iters: 1
+save_interval: 2
+num_workers: 0
+recompute: none
+eval_iters: 0
+sources:
+  - manifest: ../../Data/prepared/pilot-8k-v1/manifest.json
+    source: issue_pr
+    weight: 2
+  - manifest: ../../Data/prepared/pilot-8k-v1/manifest.json
+    source: diff_multi_file
+    weight: 1
+  - manifest: ../../Data/prepared/pilot-8k-v1/manifest.json
+    source: diff_evolution
+    weight: 1

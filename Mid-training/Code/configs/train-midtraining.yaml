@@ -1,0 +1,124 @@
+# MODEL / PATHS — paths resolve relative to this YAML, not working directory.
+# Base architecture is loaded from hf_config. Full weights are needed for a fresh run.
+output: ../../Data/training/midtraining-v1
+mode: base
+hf_model: nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-Base-BF16
+hf_revision: 434456c9a6753f29d24e23c95d622aaf17111b3b
+pretrained_checkpoint: ../../Data/checkpoints/lightning35-base
+hf_config: ../../Data/checkpoints/lightning35-base
+
+# TRAIN LENGTH / BATCH — global batch counts packs; microbatch is fixed at 1.
+# This YAML points at TINY PILOT DATA, not production data.
+train_iters: 1000
+global_batch_size: 64
+seed: 1234
+
+# ADAMW / LR — constant schedule requires min_learning_rate == learning_rate.
+learning_rate: 5.0e-05
+min_learning_rate: 5.0e-05
+lr_schedule: constant
+warmup_iters: 50
+lr_warmup_init: 0.0
+adam_beta1: 0.9
+adam_beta2: 0.95
+adam_eps: 1.0e-08
+weight_decay: 0.1
+clip_grad: 1.0
+use_distributed_optimizer: true
+
+# NONFINITE GUARD (existing custom Bridge implementation).
+# true: discard the whole global batch on missing/NaN/Inf loss or invalid grad norm.
+# Optimizer + LR scheduler do not step; data/iteration still advance.
+# When true, the two fatal checks below are forced off in the effective recipe.
+# false preserves prior behavior; set true to activate your custom guard.
+skip_nonfinite_loss_and_grad: false
+check_for_nan_in_loss: true
+check_for_nan_in_grad: true
+
+# ROUTER / MTP — frozen routers include MTP routers and correction bias.
+# freeze_router=true also disables router balancing/z losses.
+# MTP uses the Base shared/repeated head. mtp_layers=0 disables MTP.
+freeze_router: true
+mtp_layers: 2
+mtp_loss_scaling_factor: 0.1
+mtp_detach_heads: false
+
+# PARALLELISM — placeholders, user sizes B200 cluster.
+# GBS must divide by DP = WORLD_SIZE/(TP*PP*CP) without remainder.
+# Prepared alignment must satisfy CP/SP requirements.
+parallel:
+  tensor: 1
+  pipeline: 1
+  context: 1
+  expert: 1
+  expert_tensor: 1
+  sequence: false
+
+# MEMORY / KERNELS — null dropout preserves the Base values.
+# selective recompute requires explicit module names supported by your Bridge.
+# flex dispatch needs its backend libraries installed; defaults use alltoall.
+# CUDA graphs/FP8/VPP remain disabled in this launcher.
+recompute: full
+recompute_method: uniform
+recompute_num_layers: 1
+recompute_modules: null
+attention_backend: fused
+apply_rope_fusion: false
+use_fused_weighted_squared_relu: true
+hidden_dropout: null
+attention_dropout: null
+cp_comm_type: null
+moe_token_dispatcher_type: alltoall
+moe_flex_dispatcher_backend: deepep
+moe_shared_expert_overlap: false
+moe_grouped_gemm: null
+
+# COMMUNICATION / DATA LOADER — overlap options need testing on your topology.
+# persistent_workers is automatically false when num_workers=0.
+grad_reduce_in_fp32: true
+overlap_grad_reduce: false
+overlap_param_gather: false
+distributed_timeout_minutes: 10
+num_workers: 2
+pin_memory: true
+persistent_workers: true
+
+# CHECKPOINT — native torch_dist; optimizer/RNG are restored on resume.
+# save_retain_interval is a checkpoint retention INTERVAL, not a file count.
+# null leaves retention disabled (no automatic deletion).
+save_interval: 100
+async_save: false
+fully_parallel_save: true
+save_rng_state_per_dp_rank: false
+save_retain_interval: null
+
+# EVAL / LOGGING — valid sources are required when eval_iters>0.
+# W&B is disabled when wandb_project=null; credentials stay in environment.
+eval_interval: 100
+eval_iters: 0
+log_interval: 1
+tensorboard_log_interval: 1
+log_timers_to_tensorboard: true
+log_memory_to_tensorboard: false
+log_throughput: false
+wandb_project: null
+wandb_exp_name: null
+wandb_entity: null
+
+# DATA BLEND — relative input-token weights, not pack-count weights.
+# 20:10:0.75:0.75 is an example, not a finalized production mixture.
+# Add replay/agent/CI sources here once prepared with the same tokenizer,
+# sequence length and alignment. Context length comes from manifests.
+sources:
+- manifest: ../../Data/prepared/pilot-256k-v1/manifest.json
+  source: issue_pr
+  weight: 20.0
+- manifest: ../../Data/prepared/pilot-256k-v1/manifest.json
+  source: repository
+  weight: 10.0
+- manifest: ../../Data/prepared/pilot-256k-v1/manifest.json
+  source: diff_multi_file
+  weight: 0.75
+- manifest: ../../Data/prepared/pilot-256k-v1/manifest.json
+  source: diff_evolution
+  weight: 0.75

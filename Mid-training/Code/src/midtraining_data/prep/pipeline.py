@@ -1,0 +1,411 @@
+from __future__ import annotations
+
+import glob
+import hashlib
+import json
+import logging
+import os
+import random
+import shutil
+import sqlite3
+import tempfile
+from itertools import islice
+from pathlib import Path
+
+from ..utils import atomic_write_json
+from . import FORMAT_VERSION
+from .adapters import build_document, input_rows, records, sidecar_path
+from .config import PrepConfig, SourceConfig
+from .masks import split_raw_document
+from .packing import PackedWriter, digest_json, model_slots, pack_buffer
+
+logger = logging.getLogger(__name__)
+
+
+def file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(8 * 1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def discover(source: SourceConfig) -> list[Path]:
+    paths: set[Path] = set()
+    for pattern in source.paths:
+        found = [
+            Path(p).resolve()
+            for p in glob.glob(pattern, recursive=True)
+            if Path(p).is_file()
+        ]
+        if not found:
+            raise FileNotFoundError(f"No files matched source {source.name}: {pattern}")
+        for p in found:
+            if not str(p).endswith((".jsonl", ".jsonl.gz", ".parquet", ".pq")):
+                raise ValueError(f"Unsupported input format: {p}")
+            paths.add(p)
+    return sorted(paths)
+
+
+def inventory(paths: list[Path]) -> list[dict]:
+    result = []
+    for path in paths:
+        before = path.stat()
+        digest = file_sha256(path)
+        after = path.stat()
+        if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+            raise ValueError(
+                f"Input changed while hashing: {path}; use completed immutable shards"
+            )
+        result.append(
+            {
+                "path": str(path),
+                "bytes": after.st_size,
+                "mtime_ns": after.st_mtime_ns,
+                "sha256": digest,
+            }
+        )
+    return result
+
+
+def load_tokenizer(cfg: PrepConfig):
+    from transformers import AutoTokenizer
+
+    name, revision = cfg.tokenizer.name, cfg.tokenizer.revision
+    local = Path(name).is_dir()
+    if not local and not cfg.tokenizer.local_files_only:
+        from huggingface_hub import HfApi
+
+        revision = HfApi().model_info(name, revision=revision).sha
+    elif not local and (
+        len(revision) != 40
+        or any(c not in "0123456789abcdef" for c in revision.lower())
+    ):
+        raise ValueError("Offline HF tokenizer requires an immutable commit SHA")
+    tokenizer = AutoTokenizer.from_pretrained(
+        name,
+        revision=revision,
+        use_fast=True,
+        trust_remote_code=False,
+        local_files_only=cfg.tokenizer.local_files_only,
+    )
+    if not tokenizer.is_fast:
+        raise ValueError("A fast tokenizer with original-text offsets is required")
+    if tokenizer.eos_token_id is None:
+        raise ValueError("Tokenizer must define eos_token_id")
+    # Persist the exact tokenizer used, including added tokens and normalizer.
+    info = {
+        "name": name,
+        "revision": revision if not local else None,
+        "backend_sha256": hashlib.sha256(
+            tokenizer.backend_tokenizer.to_str().encode()
+        ).hexdigest(),
+        "vocab_size": len(tokenizer),
+        "eos_token_id": tokenizer.eos_token_id,
+        "special_tokens_map": tokenizer.special_tokens_map,
+    }
+    return tokenizer, info
+
+
+def template_text(cfg: PrepConfig) -> str:
+    path = (
+        Path(__file__).parent / "templates/lightning35.jinja"
+        if cfg.chat_template == "lightning35"
+        else Path(cfg.chat_template)
+    )
+    text = path.read_text(encoding="utf-8")
+    if any(s.enabled and s.format == "messages" for s in cfg.sources):
+        if "generation" not in text or "endgeneration" not in text:
+            raise ValueError(
+                "Chat template must mark assistant turns with Jinja generation blocks"
+            )
+    return text
+
+
+def prepare(cfg: PrepConfig, *, resume: bool = False) -> dict:
+    """Process each source transactionally; resume completed sources, never mix runs."""
+    cfg.output.mkdir(parents=True, exist_ok=True)
+    # Exclusive lock prevents concurrent writers; stale locks require explicit inspection/removal.
+    lock = cfg.output / ".prep.lock"
+    try:
+        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError as exc:
+        raise RuntimeError(
+            f"Prep output is locked: {lock}. Check the owning process before removing a stale lock."
+        ) from exc
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(str(os.getpid()))
+        return _prepare_locked(cfg, resume=resume)
+    finally:
+        lock.unlink(missing_ok=True)
+
+
+def _prepare_locked(cfg: PrepConfig, *, resume: bool) -> dict:
+    import tokenizers
+    import transformers
+
+    tokenizer, tokenizer_info = load_tokenizer(cfg)
+    template = template_text(cfg)
+    source_paths = {}
+    inputs = []
+    for source in cfg.sources:
+        if not source.enabled:
+            continue
+        paths = discover(source)
+        if source.max_records is not None:
+            # A pilot must not hash an entire multi-terabyte corpus to read 32 rows.
+            # Freeze only the deterministic prefix of files that will be consumed.
+            selected, remaining = [], source.max_records
+            for path in paths:
+                selected.append(path)
+                remaining -= sum(1 for _ in islice(records(path), remaining))
+                if remaining <= 0:
+                    break
+            paths = selected
+        if any(p.is_relative_to(cfg.output) for p in paths):
+            raise ValueError("Inputs must be outside the output directory")
+        source_paths[source.name] = paths
+        files = paths + (
+            [sidecar_path(source, p) for p in paths]
+            if source.format == "masked_text"
+            else []
+        )
+        logger.info("Hashing %d input files for %s", len(files), source.name)
+        inputs.append({"source": source.name, "files": inventory(files)})
+    code = {p.name: file_sha256(p) for p in sorted(Path(__file__).parent.glob("*.py"))}
+    contract = {
+        "format_version": FORMAT_VERSION,
+        "config": cfg.model_dump(mode="json"),
+        "tokenizer": tokenizer_info,
+        "template_sha256": hashlib.sha256(template.encode()).hexdigest(),
+        "versions": {
+            "transformers": transformers.__version__,
+            "tokenizers": tokenizers.__version__,
+        },
+        "code": code,
+        "inputs": inputs,
+    }
+    fingerprint = digest_json(contract)
+    run_path = cfg.output / "run.json"
+    if run_path.exists():
+        if not resume:
+            raise FileExistsError(
+                "Output already contains a run; use --resume or a new output directory"
+            )
+        if json.loads(run_path.read_text())["fingerprint"] != fingerprint:
+            raise ValueError(
+                "Resume fingerprint mismatch: config, tokenizer, code or inputs changed; use a new output"
+            )
+    else:
+        if any(p.name != ".prep.lock" for p in cfg.output.iterdir()):
+            raise FileExistsError(
+                "Refusing to write into a nonempty output without run.json"
+            )
+        tokenizer.save_pretrained(cfg.output / "tokenizer")
+        (cfg.output / "chat_template.jinja").write_text(template, encoding="utf-8")
+        atomic_write_json(run_path, {"fingerprint": fingerprint, **contract})
+
+    results = []
+    for source in cfg.sources:
+        if not source.enabled:
+            continue
+        target = cfg.output / source.name
+        receipt_path = target / "receipt.json"
+        if receipt_path.exists():
+            receipt = json.loads(receipt_path.read_text())
+            if receipt["fingerprint"] != fingerprint:
+                raise ValueError(f"Receipt fingerprint mismatch: {target}")
+            verify_files(target, receipt)
+            logger.info("Resuming: verified completed source %s", source.name)
+        else:
+            if target.exists():
+                raise FileExistsError(f"Incomplete target without receipt: {target}")
+            stage = Path(
+                tempfile.mkdtemp(prefix=f".{source.name}.staging-", dir=cfg.output)
+            )
+            try:
+                stats = prepare_source(
+                    source, source_paths[source.name], stage, cfg, tokenizer, template
+                )
+                # Check inputs still have the size/mtime that was fingerprinted.
+                for source_input in inputs:
+                    if source_input["source"] == source.name:
+                        for f in source_input["files"]:
+                            stat = Path(f["path"]).stat()
+                            if (stat.st_size, stat.st_mtime_ns) != (
+                                f["bytes"],
+                                f["mtime_ns"],
+                            ):
+                                raise ValueError(
+                                    f"Input changed during processing: {f['path']}"
+                                )
+                receipt = {
+                    "source": source.name,
+                    "split": source.split,
+                    "weight": source.weight,
+                    "fingerprint": fingerprint,
+                    "stats": stats,
+                    "files": [
+                        {
+                            "name": p.name,
+                            "bytes": p.stat().st_size,
+                            "sha256": file_sha256(p),
+                        }
+                        for p in sorted(stage.iterdir())
+                        if p.is_file()
+                    ],
+                }
+                atomic_write_json(stage / "receipt.json", receipt)
+                stage.rename(target)
+            finally:
+                if stage.exists():
+                    shutil.rmtree(stage)
+        results.append(receipt)
+    manifest = {
+        "format_version": FORMAT_VERSION,
+        "fingerprint": fingerprint,
+        "sequence_length": cfg.sequence_length,
+        "pad_seq_to_mult": cfg.alignment,
+        "loss_mask_alignment": "label_aligned_per_document",
+        "blend_weights_basis": "requested_input_token_weights_not_applied_during_prep",
+        "bridge_requirements": {
+            "answer_only_loss": True,
+            "micro_batch_size": 1,
+            "pad_to_max_length": True,
+            "return_cu_seqlen": True,
+        },
+        "sources": [
+            {
+                "name": r["source"],
+                "split": r["split"],
+                "weight": r["weight"],
+                "parquet_glob": f"{r['source']}/part-*.parquet",
+                "pack_metadata_file": f"{r['source']}/packing_metadata.json",
+                "stats": r["stats"],
+            }
+            for r in results
+        ],
+    }
+    atomic_write_json(cfg.output / "manifest.json", manifest)
+    return manifest
+
+
+def verify_files(directory: Path, receipt: dict) -> None:
+    for f in receipt["files"]:
+        path = directory / f["name"]
+        if (
+            not path.is_file()
+            or path.stat().st_size != f["bytes"]
+            or file_sha256(path) != f["sha256"]
+        ):
+            raise ValueError(f"Output checksum mismatch: {path}")
+
+
+def prepare_source(
+    source: SourceConfig,
+    paths: list[Path],
+    stage: Path,
+    cfg: PrepConfig,
+    tokenizer,
+    template: str,
+) -> dict:
+    stats = {
+        "input_records": 0,
+        "accepted_records": 0,
+        "output_documents": 0,
+        "dropped_oversize": 0,
+        "dropped_no_targets": 0,
+        "split_records": 0,
+        "boundary_masked_tokens": 0,
+        "zero_offset_tokens": 0,
+    }
+    rng = random.Random(f"{cfg.seed}:{source.name}")
+    writer = PackedWriter(stage, cfg, tokenizer.eos_token_id)
+    buffer, buffered_tokens = [], 0
+    db_path = stage / ".ids.sqlite3"
+    db = sqlite3.connect(db_path)
+    db.execute("CREATE TABLE ids (id TEXT PRIMARY KEY)")
+
+    def flush():
+        nonlocal buffer, buffered_tokens
+        for docs in pack_buffer(buffer, cfg, rng):
+            writer.write(docs)
+        buffer, buffered_tokens = [], 0
+
+    try:
+        with (stage / "rejected.jsonl").open("w", encoding="utf-8") as rejected:
+            for row, meta, location in input_rows(source, paths):
+                stats["input_records"] += 1
+                try:
+                    doc = build_document(
+                        row, meta, location, source, tokenizer, template
+                    )
+                    db.execute("INSERT INTO ids VALUES (?)", (doc.id,))
+                except Exception as exc:
+                    raise ValueError(f"{source.name} {location}: {exc}") from exc
+                for key in ("boundary_masked_tokens", "zero_offset_tokens"):
+                    stats[key] += doc.provenance.get(key, 0)
+                if len(doc.input_ids) < 2 or not any(doc.token_mask[1:]):
+                    stats["dropped_no_targets"] += 1
+                    rejected.write(
+                        json.dumps(
+                            {"id": doc.id, **location, "reason": "no_trainable_targets"}
+                        )
+                        + "\n"
+                    )
+                    continue
+                if model_slots(doc, cfg.alignment) > cfg.sequence_length:
+                    if source.oversize == "error":
+                        raise ValueError(
+                            f"{source.name}/{doc.id}: {len(doc.input_ids)} tokens exceed capacity; choose a larger sequence length or explicit oversize policy"
+                        )
+                    if source.oversize == "drop":
+                        stats["dropped_oversize"] += 1
+                        rejected.write(
+                            json.dumps(
+                                {
+                                    "id": doc.id,
+                                    **location,
+                                    "reason": "oversize",
+                                    "tokens": len(doc.input_ids),
+                                }
+                            )
+                            + "\n"
+                        )
+                        continue
+                    docs = split_raw_document(doc, cfg.sequence_length)
+                    stats["split_records"] += 1
+                else:
+                    docs = iter([doc])
+                stats["accepted_records"] += 1
+                for part in docs:
+                    if not any(part.token_mask[1:]):
+                        raise ValueError(
+                            "Raw split unexpectedly produced no supervised targets"
+                        )
+                    if buffer and (
+                        buffered_tokens + len(part.input_ids)
+                        > cfg.packing_buffer_tokens
+                        or len(buffer) >= cfg.packing_buffer_documents
+                    ):
+                        flush()
+                    buffer.append(part)
+                    buffered_tokens += len(part.input_ids)
+                    stats["output_documents"] += 1
+                if stats["input_records"] % 1000 == 0:
+                    logger.info(
+                        "%s: %d records, %d packed rows written",
+                        source.name,
+                        stats["input_records"],
+                        writer.total_packs,
+                    )
+            flush()
+            stats.update(writer.close())
+        if not stats["output_documents"] and not source.allow_empty:
+            raise ValueError(f"Source {source.name} produced no trainable documents")
+    finally:
+        writer.close_shard()
+        db.close()
+        db_path.unlink(missing_ok=True)
+    return stats

@@ -1,5 +1,5 @@
 {
-  "snapshot_date": "2026-11-08",
+  "snapshot_date": "2026-12-05",
   "repositories": {
     "Megatron-Bridge": {
       "upstream": "https://github.com/NVIDIA-NeMo/Megatron-Bridge.git",
@@ -12,6 +12,27 @@
       "working_tree_changes_included": true
     }
   },
-  "files": 4616,
-  "bytes": 139047708
+  "files": 4705,
+  "bytes": 139636946,
+  "midtraining": {
+    "code": "Mid-training/Code",
+    "data_generation_plan": "Mid-training/DATA_GENERATION_PLAN.md",
+    "includes": [
+      "data generation",
+      "tokenization and loss masking",
+      "packing",
+      "training recipes and launchers",
+      "configs",
+      "tests",
+      "documentation"
+    ],
+    "excluded": [
+      "Mid-training/Data",
+      "checkpoints",
+      "virtual environments",
+      "caches"
+    ],
+    "cpu_tests_passed": 52,
+    "gpu_training_verified": false
+  }
 }

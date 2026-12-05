@@ -1,0 +1,57 @@
+sources:
+  metadata_paths:
+    - ../../Data/metadata/SWE-rebench-V2
+    - ../../Data/metadata/SWE-rebench-V2-PRs
+  revisions:
+    SWE-rebench-V2: d7608f017a29ab256400ad4b73d5248d97204966
+    SWE-rebench-V2-PRs: fbf0ecf50f268d5344149e2f0097db6bede83737
+
+paths:
+  cloned_repo: ../../Data/cloned_repo
+  final_data: ../../Data/final_data/full-v0.1
+  auxiliary: ../../Data/auxiliary/full-v0.1
+  state: ../../Data/state
+  staging: ../../Data/staging/full-v0.1
+  reports: ../../Data/reports/full-v0.1
+
+limits:
+  active_repositories: 1
+  max_repositories: null
+  max_tasks_per_repo: null
+  max_file_bytes: 1000000
+  max_patch_bytes: 5000000
+  estimated_document_tokens: 256000
+  clone_timeout_seconds: 1800
+  command_timeout_seconds: 300
+  # Lowered for the 855-repository local continuation; stop before 8 GiB free.
+  min_free_disk_bytes: 8589934592
+
+github:
+  enrichment_mode: metadata_only
+
+llm:
+  enabled: false
+
+languages:
+  preferred_natural_languages: [en, vi]
+  programming_languages: [python, javascript, typescript, go]
+
+sampling:
+  snapshots_per_repo: 1
+  max_history_windows_per_repo: 8
+  max_commits_per_history: 12
+
+quality:
+  license_policy: permissive
+  benchmark_exclusion_manifest: exclusion_swebench_verified.txt
+  minimum_connected_fraction: 0.20
+  require_connected_multi_file: true
+  exclude_secrets: true
+
+statistics:
+  count_words: true
+  count_utf8_bytes: true
+  tokenizer_calibration: false
+  tokenizer_name: nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-Base-BF16
+
+serializer_version: v1

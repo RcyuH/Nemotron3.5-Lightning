@@ -8,3 +8,21 @@
 *.pyc
 /runs/
 /checkpoints/
+
+# Local corpora, packed datasets, model weights and experiment artifacts
+/Mid-training/Data/
+**/base_venv/
+**/venv/
+**/*.egg-info/
+**/.env.*
+!**/.env.example
+*.safetensors
+*.ckpt
+*.bin
+*.parquet
+*.arrow
+*.jsonl
+*.npy
+*.npz
+*.pt
+*.pth

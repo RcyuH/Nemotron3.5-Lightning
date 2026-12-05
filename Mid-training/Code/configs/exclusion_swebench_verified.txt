@@ -1,0 +1,15 @@
+# SWE-bench Verified revision: c104f840cc67f8b6eec6f759ebc8b2693d585d4a
+# Exact repository-name exclusion. Fork-family enrichment remains a production TODO.
+
+astropy/astropy
+django/django
+matplotlib/matplotlib
+mwaskom/seaborn
+pallets/flask
+psf/requests
+pydata/xarray
+pylint-dev/pylint
+pytest-dev/pytest
+scikit-learn/scikit-learn
+sphinx-doc/sphinx
+sympy/sympy

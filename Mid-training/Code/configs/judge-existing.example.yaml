@@ -1,0 +1,12 @@
+# Separate provider configuration: do not edit full-v0.1.yaml to run post-judging.
+# Set enabled=true, endpoint and model before a paid/provider run.
+# endpoint must be the full chat-completions URL supported by your provider.
+enabled: false
+mode: judge_only
+endpoint: null
+model: null
+api_key_environment_variable: LLM_API_KEY
+timeout_seconds: 120
+# Entire document text limit in characters, not tokenizer tokens.
+# Oversized documents are retained in judgments as needs_review, without an API call.
+max_input_characters: 120000

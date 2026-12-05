@@ -1,0 +1,299 @@
+# Mid-training data prep and packing
+
+This CPU-only pipeline converts heterogeneous documents into tokenized, packed
+Parquet for the **checked-in Megatron-Bridge packed dataset contract**. It does
+not start training, import model weights, or launch Modal jobs.
+
+The implementation is in `src/midtraining_data/prep`. Existing corpus generation
+and its `final_data`/`auxiliary` files are not modified.
+
+## Quick start
+
+From `Mid-training/Code`, using the existing environment:
+
+```bash
+export PYTHONPATH="$PWD/src"
+PYTHON=/Users/rcyuh/code/base_venv/bin/python
+
+# 32 input records per enabled source; explicitly drops oversized documents.
+$PYTHON -m midtraining_data.prep run --config configs/prep-pilot.yaml
+$PYTHON -m midtraining_data.prep validate --output ../Data/prepared/pilot-8k-v1
+$PYTHON -m midtraining_data.prep inspect \
+  --output ../Data/prepared/pilot-8k-v1 --source issue_pr --max-tokens 300
+
+# Reuse completed sources only if config, inputs, tokenizer and implementation match.
+$PYTHON -m midtraining_data.prep run --config configs/prep-pilot.yaml --resume
+```
+
+Alternatively install this project with the `tokenizer` extra; the entry point is
+`midtraining-prep`. Transformers is optional for corpus generation, but required
+for this preparation pipeline. No CUDA or PyTorch dependency is required for prep.
+
+`configs/prep-pilot-256k.yaml` prepares 16 records per enabled source at 262,144
+model slots, with CP2/TP2/SP alignment. Those settings only control data padding;
+they do not launch GPUs or establish a validated 256K training topology.
+
+The sample configs deliberately limit data. For a full run, copy a config, change
+the output directory, remove `max_records`, and choose source weights, sequence
+length and oversize policy explicitly. Source paths and local tokenizer/template
+paths resolve relative to the YAML file. Inputs must be completed immutable shards.
+Use `allow_empty: false` for real runs; the 8K inspection pilot allows empty sources
+because repository documents can all exceed 8K.
+
+## Supported inputs
+
+All sources accept local JSONL, gzipped JSONL, or Parquet files/globs. Directory
+globs are sorted deterministically. Dataset downloading is a separate step.
+
+| `format` | Required input | Loss policy |
+|---|---|---|
+| `raw_text` | `text`; optional `id` | All text tokens, excluding document-start tokens without a preceding input |
+| `masked_text` | `id`, `text`, and matching auxiliary sidecar | Preserve the supplied UTF-8 byte `loss_spans` |
+| `messages` | OpenAI-style `messages`; optional `tools` | Every assistant turn including reasoning already present, tool calls, and assistant delimiters |
+| `build_ci_logs` | `text`; optional `id`; inline spans when requested | Explicit `all_text` or `explicit_spans` policy required |
+
+Use source fields `text_field`, `id_field`, `messages_field`, `tools_field` to map
+different column names. For SWE-Zero/Hero use `messages_field: trajectory` and
+`id_field: trajectory_id`; for Open-SWE-Traces use `messages_field: messages`.
+Sources without IDs get deterministic IDs from input path and row index. IDs
+must be unique within each source; a disk-backed SQLite check catches duplicates.
+Deduplication and benchmark decontamination across sources remain corpus-curation
+tasks, not claims made by this packer. Declare train/valid/test inputs separately
+before packing; different splits should use different source names.
+
+### Raw replay
+
+```yaml
+- name: replay_cpt
+  format: raw_text
+  paths: [/data/replay/*.jsonl]
+  split: train
+  weight: 0.2
+  append_eos: true
+  oversize: split_raw
+```
+
+`split_raw` is opt-in. It splits tokenized text with a one-token carry so every
+original next-token target is supervised once. It does not insert artificial EOS
+tokens at internal cuts. Use `oversize: error` for long-context replay when losing
+the full document context is unacceptable. Existing Megatron `.bin/.idx` input
+is not supported by this first implementation; raw JSONL/Parquet is supported.
+
+### Existing Issue/PR, Repository and Diff documents
+
+```yaml
+- name: diff_multi_file
+  format: masked_text
+  paths: [/data/final_data/full-v0.1/diff/multi_file/*.jsonl]
+  final_root: /data/final_data/full-v0.1
+  auxiliary_root: /data/auxiliary/full-v0.1
+  oversize: error
+```
+
+For `final_root/<relative>.jsonl`, the sidecar is
+`auxiliary_root/provenance/<relative>.jsonl`. The existing generator writes records
+in matching order. Prep streams the two files together and verifies each ID and
+text SHA-256; **reordered/missing/extra rows are errors**, not silently joined.
+Pilot `max_records` intentionally checks only the selected prefix.
+
+Span offsets are `[start, end)` UTF-8 byte offsets in the decoded `text`, not JSON
+file byte offsets. Spans must completely partition the text and end at Unicode
+character boundaries. Text is tokenized once; character offsets from the fast
+tokenizer are converted to byte offsets. A token is supervised only when its
+entire text interval is in a trainable region. Tokens crossing different policies
+or having empty offsets are masked and counted. Adjacent spans with the same
+policy are merged before mapping, to avoid unnecessary loss of supervision.
+
+This faithfully carries **v0.1 masks**, including their limitations. It does not
+retroactively implement paper-level diff-header/license-block masking. That needs
+a separately versioned corpus/span upgrade. No automatic regex modification of
+the source text is performed here.
+
+### Agent trajectories
+
+The bundled `lightning35.jinja` is derived from
+`nemotron/src/nemotron/data_prep/templates/lightning35.jinja`, under Apache-2.0
+(license included next to it). Only Jinja `generation` tags were added around
+assistant branches. The template does not change rendered text. HF's public
+`return_assistant_tokens_mask` API tokenizes the entire rendered conversation and
+returns role-based masks. A custom template path is also accepted; it must mark
+assistant outputs with generation blocks and must be verified by its owner.
+
+Prep explicitly sets `truncate_history_thinking=False`, `medium_effort=False`,
+`add_generation_prompt=False`. It preserves complete trajectories and existing
+reasoning across user turns rather than splitting at each user message. System,
+user and tool observations are retained as context with no direct loss.
+Reference patches in metadata are never inserted into the conversation.
+
+Tool schemas may be dictionaries or JSON-encoded strings. Tool argument strings
+are decoded to objects before rendering. Outstanding tool-call IDs are checked.
+When a published dataset omits a response ID, an unambiguous single outstanding
+call (or unique matching tool name) is allowed; ambiguous/orphan responses fail.
+Only text messages are supported. Multimodal content, unfinished tool interactions
+and trajectories not ending in an assistant completion fail explicitly.
+
+Message sources do not append an extra EOS by default: the template owns its
+delimiters. Text sources append the tokenizer's EOS unless already present. Its
+loss flag follows the last text token, so an entirely masked document does not
+become an EOS-only training example. `append_eos` can override the source default.
+EOS is read from the actual tokenizer and recorded; no ID such as 2 is hardcoded.
+
+### Build and CI logs: provisional adapter
+
+This is a separate source type. There is **no LogHub/GHALogs downloader, 120/16
+window construction, timestamp/hostname detector, workflow-history reconstruction,
+or LLM diagnosis generation** in this release. Those will be completed when the
+actual input datasets arrive.
+
+For a preconstructed log sample with known masking:
+
+```json
+{"id":"log-1","text":"context\ntarget\n","loss_spans":[{"start":0,"end":8,"loss":false},{"start":8,"end":15,"loss":true}]}
+```
+
+Use `log_loss_policy: explicit_spans`. Use `all_text` only when deliberately
+choosing full-text loss; it is not presented as reproducing the paper. The log
+source in example configs is disabled until real inputs are supplied.
+
+## Packing contract
+
+There are two mask coordinate systems:
+
+1. Adapter output: `token_mask[k]` says whether token `input_ids[k]` is a target.
+2. Packed output: `loss_mask[j]` says whether **`input_ids[j+1]`** is a target,
+   within its own document. The mask is shifted exactly once at materialization.
+
+Bridge's collator removes the last token of each stored document for inputs and
+the first token for labels. `seq_start_id` lists stored-document start offsets;
+it does **not** include the final endpoint. No cross-document prediction is made.
+
+`sequence_length` is the number of model input slots **after** these per-document
+shifts. Consequently, a Parquet row can contain more stored tokens than
+`sequence_length` (one extra label token per document). Do not truncate the stored
+arrays to `sequence_length` before Bridge collates them.
+
+Each document's model input length is aligned to:
+
+```text
+lcm(2*CP if CP>1 else 1, CP*TP if SP else 1, pad_to_multiple_of)
+```
+
+Padding uses the actual tokenizer EOS ID with zero loss, matching the checked-in
+Bridge collator's logical/physical boundary convention. Packer capacity includes
+alignment padding; tail padding is left for Bridge's `pad_to_max_length=True`.
+
+Packing is bounded best-fit decreasing. The buffer is capped by both token and
+document counts, with seeded tie-breaking and pack order. Memory is bounded by
+that buffer plus the largest individual input record and configured Parquet row
+group. Processing is serial per source in this release. Sources and splits are
+packed independently; prep does not oversample, duplicate or mix source documents
+to implement weights. `weight` is carried into the manifest for the future
+training sampler. Track input/model tokens and supervised tokens separately.
+
+Structured documents over capacity support `error` (default) or explicit `drop`,
+recorded in `rejected.jsonl`. Arbitrary splitting of trajectories/repositories/diffs
+is intentionally rejected. Semantic chunking belongs upstream and remains future
+work. Documents with no trainable targets are rejected and counted.
+
+## Outputs, validation and resume
+
+```text
+prepared/<run>/
+  run.json                       # config, input checksums, tokenizer/code fingerprint
+  tokenizer/                     # exact saved fast tokenizer
+  chat_template.jinja             # exact mask-aware template
+  manifest.json                  # all-source success marker and future blend manifest
+  <source>/
+    part-000000.parquet           # input_ids:int32[], loss_mask:uint8[], seq_start_id:int32[]
+    part-000000.provenance.jsonl  # per-pack source IDs, ranges, token/mask hashes
+    packing_metadata.json         # Bridge list-form metadata for padded cu_seqlens
+    rejected.jsonl               # IDs/locations/reasons, not entire source text
+    receipt.json                 # output checksums and exact counts
+```
+
+HF model revisions are resolved to immutable SHAs before tokenization. The sample
+config already pins a Base revision. A local tokenizer directory or offline cache
+with an explicit SHA can also be used (`local_files_only: true`). Tokenizer model
+weights are never downloaded. Run identity includes the tokenizer backend hash,
+template hash, source-file SHA-256, configuration, implementation hashes, and
+Transformers/tokenizers versions.
+
+Sources write into owned staging directories and are renamed into place only on
+success. Completed sources have verified receipts and can be resumed. An interrupted
+source is restarted from its beginning; tokenization is not resumed at an arbitrary
+record. Failed staging directories are cleaned on normal exceptions. A hard kill
+can leave `.source.staging-*` and `.prep.lock`; inspect the PID in the lock before
+manually removing stale artifacts. Concurrent writers to the same output are
+rejected. Changing inputs, config or implementation requires a new output directory.
+
+`validate` verifies checksums, schema, token ranges, complete pack/document mapping,
+alignment, zero padding/boundary losses, exact original-token/target-mask hashes,
+and aggregate counts. `inspect` decodes supervised and masked TARGET spans for
+human inspection; it does not confuse input positions with prediction targets.
+
+## Future Bridge integration
+
+For each enabled source, use its Parquet path and `packing_metadata.json` with
+`GPTSFTPackedParquetDataset`. Required runtime settings include:
+
+```text
+answer_only_loss = True   # preserve custom masks, also for raw-text sources
+micro_batch_size = 1
+return_cu_seqlen = True
+pad_to_max_length = True
+max_seq_length = manifest.sequence_length
+pad_seq_to_mult = manifest.pad_seq_to_mult
+```
+
+Changing CP/TP/SP may require rebuilding packs. `pad_cu_seqlens=True` additionally
+uses the metadata JSON; the writer supplies `max_samples_per_bin`,
+`dataset_max_seqlen`, and `min_packed_seqlen`. This release tests actual checked-in
+CPU collator methods against these outputs, including padded cu_seqlens. It does
+not claim GPU attention/Mamba isolation, MTP, CP execution, gradient normalization,
+256K training performance, or a complete mixed-source training provider has been
+validated. Those belong to the deferred training work.
+
+## Tests
+
+```bash
+PYTHONPATH=src /Users/rcyuh/code/base_venv/bin/python -m pytest tests/test_prep.py -q
+
+# Include real-Base-tokenizer integration checks without network access:
+MIDTRAINING_TEST_TOKENIZER="$PWD/../Data/prepared/pilot-8k-v1/tokenizer" \
+  PYTHONPATH=src /Users/rcyuh/code/base_venv/bin/python -m pytest tests/test_prep.py -q
+```
+
+Tests cover Unicode spans, boundary-straddling tokens, complete multi-turn/tool
+masking, template render parity, unfinished calls, raw chunk target conservation,
+determinism, all source formats, resume, corrupted output, bad sidecars, duplicate
+IDs, exclusive output locking, oversize behavior, and the real Bridge CPU collator.
+The collator test extracts its checked-in Python methods to avoid importing the
+entire CUDA dependency graph; it skips without PyTorch or the adjacent checkout.
+
+## Verification performed on 2026-12-05
+
+- 22 selected tests passed: prep tests (including the real Base tokenizer) and
+  existing serialization/storage tests. Ruff check and formatting check passed.
+- Built a wheel and checked that it contains the CLI, chat template and license.
+- Ran the 256K pilot on 16 existing v0.1 records per source, using the pinned Base
+  tokenizer, alignment 4 for CP2/TP2/SP, and explicit oversized-record rejection.
+- Validated output checksums and token/mask conservation, then successfully resumed
+  all four completed sources without rebuilding them.
+- Passed all 13 real pilot packs through the checked-in Bridge CPU collator methods,
+  both with and without padded `cu_seqlens`. Supervised labels matched exactly;
+  alignment padding and tail padding had no loss. This does not exercise GPU kernels.
+
+| Source | Input records | Accepted | Over 256K | Packs | Model input tokens | Supervised tokens |
+|---|---:|---:|---:|---:|---:|---:|
+| Issue/PR | 16 | 16 | 0 | 5 | 1,103,336 | 1,042,202 |
+| Repository | 16 | 9 | 7 | 6 | 1,141,284 | 1,126,327 |
+| Multi-file diff | 16 | 16 | 0 | 1 | 220,084 | 151,963 |
+| Code evolution | 16 | 16 | 0 | 1 | 138,001 | 112,408 |
+| Total | 64 | 57 | 7 | 13 | 2,602,705 | 2,432,900 |
+
+Local artifacts are in `../Data/prepared/pilot-256k-v1`; machine-readable collator
+results are in `../Data/reports/prep-bridge-cpu-verification.json`. The short 8K
+pilot is for inspection only: all first 32 repository records exceed 8K. Real
+tokenization also shows that some v0.1 documents exceed 256K despite their upstream
+estimated token budget, so production generation needs semantic splitting or an
+explicit rejection policy. No source document was modified by these pilots.
