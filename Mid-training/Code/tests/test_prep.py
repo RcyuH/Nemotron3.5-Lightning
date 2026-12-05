@@ -179,6 +179,23 @@ def test_complete_chat_mask_and_render_parity(tmp_path, tokenizer):
     assert doc.input_ids == original_ids["input_ids"]
 
 
+def test_huggingface_template_provenance_and_exact_patch(tmp_path):
+    from midtraining_data.prep import pipeline
+
+    root = Path(pipeline.__file__).parent / "templates"
+    original = (root / "lightning35.upstream.jinja").read_bytes()
+    patched = (root / "lightning35.jinja").read_bytes()
+    provenance = json.loads((root / "lightning35.source.json").read_text())
+    assert hashlib.sha256(original).hexdigest() == provenance["upstream_sha256"]
+    assert hashlib.sha256(patched).hexdigest() == provenance["patched_sha256"]
+    assert patched.count(b"{%- generation %}") == 1
+    assert patched.count(b"{%- endgeneration %}") == 1
+    assert patched.replace(b"{%- generation %}", b"").replace(
+        b"{%- endgeneration %}", b""
+    ) == original
+    assert template_text(config(tmp_path)) == patched.decode("utf-8")
+
+
 def test_tool_validation(tmp_path):
     src = SourceConfig(name="traces", format="messages", paths=["unused"])
     msgs = trace()

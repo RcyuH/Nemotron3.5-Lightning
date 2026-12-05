@@ -1,0 +1,10 @@
+{
+  "repo_id": "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16",
+  "revision": "a9904d24bcc1d289a1950fa9d2b978c47cf903b9",
+  "filename": "chat_template.jinja",
+  "url": "https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/blob/a9904d24bcc1d289a1950fa9d2b978c47cf903b9/chat_template.jinja",
+  "upstream_sha256": "58933db77d3099b4f78c55a38347a72e1ea05b97d6bd8f38775303dc0194e0a9",
+  "patched_sha256": "09b7801a28b9b4bd8dacce008df3414868535f59bcd5c9bd3280fb38cba8fd81",
+  "modification": "Only add {%- generation %} and {%- endgeneration %} around assistant branch; no other changes.",
+  "base_checkpoint_note": "Base-BF16 revision 434456c9a6753f29d24e23c95d622aaf17111b3b has no chat_template.jinja or tokenizer_config.chat_template. Tokenizer remains Base."
+}

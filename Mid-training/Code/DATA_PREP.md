@@ -111,10 +111,14 @@ the source text is performed here.
 
 ### Agent trajectories
 
-The bundled `lightning35.jinja` is derived from
-`nemotron/src/nemotron/data_prep/templates/lightning35.jinja`, under Apache-2.0
-(license included next to it). Only Jinja `generation` tags were added around
-assistant branches. The template does not change rendered text. HF's public
+The bundled `lightning35.jinja` is downloaded from Hugging Face checkpoint
+`nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16`, pinned to revision
+`a9904d24bcc1d289a1950fa9d2b978c47cf903b9`. The Base checkpoint has no published
+chat template; the tokenizer still comes from Base. The original download is kept
+as `templates/lightning35.upstream.jinja`; `templates/lightning35.source.json`
+records its source URL, revision and both file hashes. Only Jinja `generation`
+tags were added around the assistant branch, with no other changes to the upstream
+file. The template does not change rendered text. HF's public
 `return_assistant_tokens_mask` API tokenizes the entire rendered conversation and
 returns role-based masks. A custom template path is also accepted; it must mark
 assistant outputs with generation blocks and must be verified by its owner.

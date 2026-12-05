@@ -1,6 +1,3 @@
-{# Copyright (c) 2026 NVIDIA CORPORATION. Apache-2.0.
-Derived from nemotron/src/nemotron/data_prep/templates/lightning35.jinja.
-Only assistant generation tags were added; rendering is unchanged. #}
 {% macro render_extra_keys(json_dict, handled_keys) %}
     {%- if json_dict is mapping %}
         {%- for json_key in json_dict if json_key not in handled_keys %}
@@ -13,7 +10,6 @@ Only assistant generation tags were added; rendering is unchanged. #}
     {%- endif %}
 {% endmacro %}
 {%- set enable_thinking = enable_thinking if enable_thinking is defined else True %}
-{%- set medium_effort = medium_effort if medium_effort is defined else False %}
 {%- set truncate_history_thinking = truncate_history_thinking if truncate_history_thinking is defined else True %}
 {%- set ns = namespace(last_user_idx = -1) %}
 {%- set loop_messages = messages %}
@@ -167,11 +163,7 @@ Only assistant generation tags were added; rendering is unchanged. #}
     {%- endgeneration %}{%- elif message.role == "user" or message.role == "system" %}
         {{- '<|im_start|>' + message.role + '\n' }}
         {%- set content = message.content | string %}
-        {%- if message.role == "user" and loop.index0 == ns.last_user_idx and medium_effort %}
-            {{- content + '\n\n{reasoning effort: efficient}' }}
-        {%- else %}
-            {{- content }}
-        {%- endif %}
+        {{- content }}
         {{- '<|im_end|>\n' }}
     {%- elif message.role == "tool" %}
         {%- if loop.previtem and loop.previtem.role != "tool" %}
