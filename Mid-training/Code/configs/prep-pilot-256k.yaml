@@ -16,6 +16,10 @@ sequence_parallel: true
 pad_to_multiple_of: 1
 packing_buffer_tokens: 1048576
 packing_buffer_documents: 64
+packing_algorithm: first_fit_decreasing # Exact Nemotron implementation.
+packing_min_fill_ratio: 0.95 # Emit near-full packs; retain shorter packs across buffers.
+packing_carry_tokens: 4194304 # Extra retained token budget, NOT bytes/RAM.
+packing_carry_documents: 16384 # Emit fullest retained packs if either carry limit is exceeded.
 packs_per_shard: 16
 row_group_size: 1
 seed: 1234

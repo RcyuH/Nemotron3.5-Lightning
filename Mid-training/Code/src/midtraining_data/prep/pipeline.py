@@ -21,7 +21,7 @@ from .adapters import input_rows, records, sidecar_path
 from .config import PrepConfig, SourceConfig
 from .errors import SampleFailure
 from .masks import split_raw_document
-from .packing import PackedWriter, digest_json, model_slots, pack_buffer
+from .packing import PackedWriter, RollingPacker, digest_json, model_slots
 from .parallel import document_builder
 from .progress import PrepProgress
 
@@ -439,14 +439,15 @@ def prepare_source(
     }
     rng = random.Random(f"{cfg.seed}:{source.name}")
     writer = PackedWriter(stage, cfg, tokenizer.eos_token_id)
+    packer = RollingPacker(cfg, rng)
     buffer, buffered_tokens = [], 0
     db_path = stage / ".ids.sqlite3"
     db = sqlite3.connect(db_path)
     db.execute("CREATE TABLE ids (id TEXT PRIMARY KEY)")
 
-    def flush():
+    def flush(*, final=False):
         nonlocal buffer, buffered_tokens
-        for docs in pack_buffer(buffer, cfg, rng):
+        for docs in packer.drain(buffer, final=final):
             writer.write(docs)
         buffer, buffered_tokens = [], 0
 
@@ -466,6 +467,9 @@ def prepare_source(
                     "errors": stats["dropped_errors"],
                     "packs": writer.total_packs,
                     "packed_tokens": writer.model_tokens,
+                    "carry_tokens": packer.pending_tokens,
+                    "carry_docs": len(packer.pending),
+                    "pressure_packs": packer.stats["packing_emitted_pressure"],
                     "missing_sidecars": len(skipped_shards),
                 },
             ) as progress,
@@ -585,8 +589,9 @@ def prepare_source(
                         stats["output_documents"] += 1
                 finally:
                     progress.advance()
-            flush()
+            flush(final=True)
             stats.update(writer.close())
+            stats.update(packer.stats)
         if not stats["output_documents"] and not source.allow_empty:
             if cfg.sample_error_policy == "skip" and (
                 stats["dropped_errors"] or skipped_shards

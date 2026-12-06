@@ -1,0 +1,7 @@
+{
+  "repository": "https://github.com/NVIDIA-NeMo/Nemotron",
+  "revision": "68c3751f8cf2eccbb5e9c20a63c27869c3473fed",
+  "path": "src/nemotron/data_prep/packing/algorithms.py",
+  "sha256": "bd99680c7c28b89ab859cbd7fbfcc1672e9d49bb8f2cef12b2c83ac875d0030f",
+  "modifications": "None: exact copy of the checked-in upstream algorithm module. Rolling-buffer orchestration and Bridge materialization are in packing.py."
+}

@@ -26,6 +26,12 @@ Prep progress defaults to `progress: auto`: a Rich bar on terminal stderr or
 periodic plain lines in redirected logs. Use `--progress log` and `tail -f` on
 your log file to monitor sidecar checks, hashing and sample processing. Manifest
 JSON on stdout remains clean.
+Packing now reuses the pinned Nemotron first-fit algorithms and carries underfilled
+packs across input buffers/files within each source. `packing_min_fill_ratio`
+(default 0.95) controls normal emission; `packing_carry_tokens` and
+`packing_carry_documents` bound retention. Memory-pressure packs and end-of-source
+tails are preserved and reported, never silently dropped. See the packing contract
+in `DATA_PREP.md` before changing these limits or restarting an old prep run.
 To inspect packed output, open
 [`notebooks/inspect_packed_data.ipynb`](notebooks/inspect_packed_data.ipynb): choose a
 shard or folder, sample a random pack and view text with red masked targets and

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import random
 from pathlib import Path
 
@@ -10,6 +11,7 @@ import pyarrow.parquet as pq
 
 from .config import PrepConfig
 from .masks import TokenDocument
+from ._nemotron_packing_algorithms import get_packer
 
 
 SCHEMA = pa.schema(
@@ -34,33 +36,100 @@ def model_slots(document: TokenDocument, alignment: int) -> int:
 
 
 def pack_buffer(documents: list[TokenDocument], cfg: PrepConfig, rng: random.Random):
-    """Bounded best-fit decreasing, with seeded ties and pack order.
+    """Reuse Nemotron's exact first-fit algorithms on aligned MODEL lengths.
 
     Capacity is measured AFTER each document's next-token shift. Bridge removes
     one stored token per document, not one token per entire pack.
     """
     shuffled = list(documents)
     rng.shuffle(shuffled)
-    shuffled.sort(key=lambda d: model_slots(d, cfg.alignment), reverse=True)
-    bins: list[tuple[int, list[TokenDocument]]] = []
-    for doc in shuffled:
-        size = model_slots(doc, cfg.alignment)
+    lengths = [model_slots(doc, cfg.alignment) for doc in shuffled]
+    for size in lengths:
         if size <= 0 or size > cfg.sequence_length:
             raise ValueError(
                 "Document cannot fit; handle oversize documents before packing"
             )
-        candidates = [
-            (free - size, i) for i, (free, _) in enumerate(bins) if free >= size
-        ]
-        if candidates:
-            free, i = min(candidates)
-            bins[i][1].append(doc)
-            bins[i] = free, bins[i][1]
-        else:
-            bins.append((cfg.sequence_length - size, [doc]))
+    # Upstream accepts overlong inputs by counting them as truncated. Our guard
+    # above forbids that: tokenization/oversize policy is the only place to split.
+    packer = get_packer(
+        cfg.packing_algorithm, cfg.sequence_length, seed=rng.getrandbits(64)
+    )
+    bins, metrics = packer.pack(lengths)
+    if metrics.num_truncated:
+        raise ValueError("Nemotron packer attempted to truncate a document")
     rng.shuffle(bins)
-    for _, docs in bins:
-        yield docs
+    for indices in bins:
+        yield [shuffled[i] for i in indices]
+
+
+class RollingPacker:
+    """Keep underfilled documents across batches; bound retained token payloads.
+
+    Each round invokes Nemotron over carry + new documents. Only sufficiently
+    filled packs are emitted immediately. Under memory pressure the fullest
+    remaining packs are emitted until BOTH carry budgets hold. End-of-source
+    emits every remainder, never drops/duplicates/truncates data.
+    """
+
+    def __init__(self, cfg: PrepConfig, rng: random.Random):
+        self.cfg, self.rng = cfg, rng
+        self.pending = []
+        self.pending_tokens = 0
+        self.finished = False
+        self.stats = {
+            "packing_rounds": 0,
+            "packing_emitted_fill": 0,
+            "packing_emitted_pressure": 0,
+            "packing_emitted_tail": 0,
+            "packing_peak_carry_tokens": 0,
+            "packing_peak_carry_documents": 0,
+        }
+
+    def drain(self, documents, *, final=False):
+        if self.finished:
+            raise RuntimeError("Cannot add data after source finalization")
+        combined = self.pending + list(documents)
+        self.pending, self.pending_tokens = [], 0
+        self.stats["packing_rounds"] += 1
+        threshold = math.ceil(
+            self.cfg.sequence_length * self.cfg.packing_min_fill_ratio
+        )
+        retained = []
+        retained_tokens = retained_documents = 0
+        for pack in pack_buffer(combined, self.cfg, self.rng):
+            slots = sum(model_slots(doc, self.cfg.alignment) for doc in pack)
+            if final or slots >= threshold:
+                reason = "tail" if final and slots < threshold else "fill"
+                self.stats[f"packing_emitted_{reason}"] += 1
+                yield pack
+            else:
+                tokens = sum(len(doc.input_ids) for doc in pack)
+                retained.append((slots, tokens, pack))
+                retained_tokens += tokens
+                retained_documents += len(pack)
+        # Remove fullest candidates first; shorter remainders are easier to fill
+        # with later documents. Stable ties follow the seeded upstream output.
+        retained.sort(key=lambda item: item[0], reverse=True)
+        for _, tokens, pack in retained:
+            if (
+                retained_tokens > self.cfg.packing_carry_tokens
+                or retained_documents > self.cfg.packing_carry_documents
+            ):
+                retained_tokens -= tokens
+                retained_documents -= len(pack)
+                self.stats["packing_emitted_pressure"] += 1
+                yield pack
+            else:
+                self.pending.extend(pack)
+        self.pending_tokens = retained_tokens
+        self.stats["packing_peak_carry_tokens"] = max(
+            self.stats["packing_peak_carry_tokens"], retained_tokens
+        )
+        self.stats["packing_peak_carry_documents"] = max(
+            self.stats["packing_peak_carry_documents"], len(self.pending)
+        )
+        if final:
+            self.finished = True
 
 
 def materialize(
@@ -124,6 +193,7 @@ class PackedWriter:
         self.shard_index = -1
         self.shard_rows = 0
         self.total_packs = 0
+        self.underfilled_packs = 0
         self.max_documents = 0
         self.max_document_slots = 0
         self.min_packed_slots = cfg.sequence_length
@@ -149,6 +219,10 @@ class PackedWriter:
         self.rows.append(row)
         self.shard_rows += 1
         self.total_packs += 1
+        if meta["model_slots"] < math.ceil(
+            self.cfg.sequence_length * self.cfg.packing_min_fill_ratio
+        ):
+            self.underfilled_packs += 1
         self.max_documents = max(self.max_documents, len(documents))
         self.max_document_slots = max(
             self.max_document_slots,
@@ -194,6 +268,10 @@ class PackedWriter:
         capacity = self.total_packs * self.cfg.sequence_length
         return {
             "packs": self.total_packs,
+            "underfilled_packs": self.underfilled_packs,
+            "underfilled_pack_fraction": self.underfilled_packs / self.total_packs
+            if self.total_packs
+            else 0,
             "shards": self.shard_index + 1,
             "model_tokens": self.model_tokens,
             "supervised_tokens": self.supervised_tokens,

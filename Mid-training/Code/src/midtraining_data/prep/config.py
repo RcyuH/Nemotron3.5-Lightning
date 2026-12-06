@@ -70,6 +70,12 @@ class PrepConfig(StrictModel):
     pad_to_multiple_of: int = Field(default=1, ge=1)
     packing_buffer_tokens: int = Field(default=1048576, ge=16)
     packing_buffer_documents: int = Field(default=1024, ge=1)
+    packing_algorithm: Literal["first_fit_decreasing", "first_fit_shuffle"] = (
+        "first_fit_decreasing"
+    )
+    packing_min_fill_ratio: float = Field(default=0.95, gt=0, le=1, allow_inf_nan=False)
+    packing_carry_tokens: int = Field(default=4194304, ge=0)
+    packing_carry_documents: int = Field(default=16384, ge=0)
     num_workers: int = Field(default=1, ge=1)
     progress: Literal["auto", "bar", "log", "off"] = "auto"
     progress_interval_seconds: float = Field(default=10.0, gt=0, allow_inf_nan=False)

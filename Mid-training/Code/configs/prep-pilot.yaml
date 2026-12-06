@@ -10,6 +10,10 @@ sequence_parallel: false
 pad_to_multiple_of: 1
 packing_buffer_tokens: 131072
 packing_buffer_documents: 128
+packing_algorithm: first_fit_decreasing # Exact Nemotron implementation.
+packing_min_fill_ratio: 0.95 # Emit near-full packs; retain shorter packs across buffers.
+packing_carry_tokens: 4194304 # Extra retained token budget, NOT bytes/RAM.
+packing_carry_documents: 16384 # Emit fullest retained packs if either carry limit is exceeded.
 num_workers: 1 # Set e.g. 16 on a CPU server; defaults to the in-process path.
 sample_error_policy: skip # Log/reject bad samples and continue; "raise" for debugging.
 progress: auto # Terminal bar; periodic plain lines when stderr is redirected.

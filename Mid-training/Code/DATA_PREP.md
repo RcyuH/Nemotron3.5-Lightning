@@ -394,13 +394,79 @@ Padding uses the actual tokenizer EOS ID with zero loss, matching the checked-in
 Bridge collator's logical/physical boundary convention. Packer capacity includes
 alignment padding; tail padding is left for Bridge's `pad_to_max_length=True`.
 
-Packing is bounded best-fit decreasing. The buffer is capped by both token and
-document counts, with seeded tie-breaking and pack order. Memory is bounded by
-that buffer plus the largest individual input record and configured Parquet row
-group. Processing is serial per source in this release. Sources and splits are
-packed independently; prep does not oversample, duplicate or mix source documents
-to implement weights. `weight` is carried into the manifest for the future
-training sampler. Track input/model tokens and supervised tokens separately.
+Packing now directly calls Nemotron's `get_packer()` algorithms, with a rolling
+carry buffer across input batches **and files within the same source**. The old
+implementation finalized every buffer, including very short remainder packs.
+The replacement keeps those remainders available for later documents.
+
+```yaml
+packing_algorithm: first_fit_decreasing  # or first_fit_shuffle
+packing_buffer_tokens: 1048576          # new documents before a packing round
+packing_buffer_documents: 64            # new-document count trigger
+packing_min_fill_ratio: 0.95
+packing_carry_tokens: 4194304           # retained original token count, not bytes
+packing_carry_documents: 16384
+```
+
+Each round packs retained documents plus the new buffer using Nemotron. Packs
+whose aligned model slots reach `ceil(sequence_length * packing_min_fill_ratio)`
+are emitted. Shorter packs are retained and can be regrouped in later rounds.
+If either carry budget is exceeded, the fullest remaining packs are emitted
+until both budgets hold. At end-of-source every remaining pack is written,
+including short tails. No document is discarded, repeated or truncated to improve
+packing efficiency. Setting either carry budget to zero disables retention.
+The fill target is **not a guarantee**: pressure, source tails and indivisible
+document lengths can still produce short packs. Large documents may be unable
+to share a pack even with a large buffer.
+
+Carry limits bound retained token/document counts after each round, not total
+RSS. Peak memory additionally includes the incoming buffer, the largest input
+document, worker queues/working memory, metadata, Python objects and Parquet row
+groups. No source-wide token spool is created. The upstream first-fit search is
+linear over bins; increasing buffers arbitrarily can also increase CPU time.
+
+The exact upstream `algorithms.py` is bundled as
+`src/midtraining_data/prep/_nemotron_packing_algorithms.py`, pinned to local
+Nemotron revision `68c3751f8cf2eccbb5e9c20a63c27869c3473fed`. Its SHA256 and source
+path are in `nemotron_packing_source.json`, with the original Apache license in
+`NEMOTRON_PACKING_LICENSE`. This is actual code reuse, not a renamed copy of our
+old best-fit algorithm. Bundling its dependency-free module makes offline servers
+independent of a separately installed Nemotron/Ray/Cosmos pipeline. Its bytes are
+included in the existing prep implementation fingerprint.
+
+We deliberately retain our Bridge materializer: upstream's generic builder
+budgets unshifted stored lengths and permits truncation. Our adapter supplies
+aligned **post-shift model lengths** to the original algorithm and rejects all
+overcapacity input before calling it; output preserves exact original tokens,
+loss masks, per-document shifts, CP/SP padding and provenance. Seeded tie/bin
+ordering remains deterministic, including with multiple tokenizer workers.
+
+Manifest/receipt stats now include `packing_emitted_fill`,
+`packing_emitted_pressure`, `packing_emitted_tail`, `packing_peak_carry_tokens`,
+`packing_peak_carry_documents`, `underfilled_packs` and
+`underfilled_pack_fraction`. Underfilled means below the configured fill target
+in aligned model slots; `packing_efficiency` still excludes alignment padding.
+Progress includes `carry_tokens`, `carry_docs` and `pressure_packs`. A high pressure
+count indicates retention limits may be too small for the document distribution.
+
+Sources and splits remain packed independently; prep does not oversample,
+duplicate or mix sources to implement weights. Prep `weight` is recorded in the
+manifest; the training config controls its own blend. Track input/model tokens
+and supervised tokens separately. Existing prepared output remains readable,
+but getting denser packs requires a new prep run/output; old packs are not
+rewritten and an old run cannot be resumed with changed packing code/config.
+
+Verification of this change: 83 prep/packing/notebook tests passed, including
+upstream-module SHA256 identity, calls to the original Nemotron algorithms,
+multi-buffer/file carry, deterministic serial/multiprocess output, retention
+limits and exact token/target-mask conservation. Repacking the existing 57-document
+256K pilot in a temporary directory preserved all document hashes and supervised
+token counts: repository went from 6 to 5 packs (72.56% to 87.07% efficiency),
+while the other three sources kept their pack counts. Original pilot files were
+not modified. A synthetic 3,000-document length-only case (repeated buffers of
+256,000 + 256,000 + 10,000 model tokens at capacity 262,144) went from 3,000 packs
+with independent buffers to 2,040 with carry, increasing efficiency from 66.38%
+to 97.61%. These checks are not a throughput or efficiency guarantee for 50B tokens.
 
 Structured documents over capacity support `error` (default) or explicit `drop`,
 recorded in `rejected.jsonl`. Arbitrary splitting of trajectories/repositories/diffs

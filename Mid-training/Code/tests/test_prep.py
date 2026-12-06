@@ -420,6 +420,26 @@ def test_duplicate_ids_fail_and_output_lock_is_respected(
     assert lock.read_text() == "someone-else"
 
 
+@pytest.mark.parametrize("num_workers", [1, 2])
+def test_pipeline_carries_packs_across_buffers_and_input_shards(
+    tmp_path, tokenizer, num_workers
+):
+    cfg = config(tmp_path, num_workers=num_workers, packing_buffer_documents=1)
+    rows = [{"id": str(i), "text": "Context answer"} for i in range(200)]
+    write_jsonl(tmp_path / "part-a.jsonl", rows[:100])
+    write_jsonl(tmp_path / "part-b.jsonl", rows[100:])
+    cfg.sources[0].paths = [str(tmp_path / "part-*.jsonl")]
+    manifest = prepare(cfg)
+    stats = manifest["sources"][0]["stats"]
+    assert stats["accepted_records"] == stats["output_documents"] == 200
+    assert stats["packs"] < 20  # Old flush-on-every-buffer produced 200 packs here.
+    assert stats["packing_efficiency"] > 0.8
+    assert stats["packing_emitted_pressure"] == 0
+    assert stats["packing_emitted_tail"] <= 1
+    assert stats["packing_rounds"] == 200
+    assert validate_prepared(cfg.output)["documents"] == 200
+
+
 def test_model_slot_budget_not_unshifted_storage_length(tmp_path):
     cfg = config(tmp_path)
     cfg.sequence_length = 16
