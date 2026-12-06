@@ -9,9 +9,12 @@ row limit; GH Archive is streamed and never downloaded as one giant file.
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import os
+import re
 import sys
+import threading
 import zlib
 from collections import defaultdict
 from pathlib import Path
@@ -169,7 +172,13 @@ def _github_pr_row(client: httpx.Client, repo: str, number: int, source: str, me
     }
 
 
-def download_preequal(output: Path, raw: Path, limit: int | None, token: str | None) -> int:
+def download_preequal(
+    output: Path,
+    raw: Path,
+    limit: int | None,
+    token: str | None,
+    workers: int = 12,
+) -> int:
     """Download the small BSON metadata dump; enrich only the requested PRs."""
     raw.mkdir(parents=True, exist_ok=True)
     bson_path = raw / "pull_requests.bson"
@@ -182,22 +191,84 @@ def download_preequal(output: Path, raw: Path, limit: int | None, token: str | N
     from bson import decode_file_iter
 
     client = _github_client(token)
+    tree_response = client.get(
+        "https://api.github.com/repos/snail-unamur/PReQual-dataset/git/trees/main?recursive=1"
+    )
+    tree_response.raise_for_status()
+    base_commits: dict[tuple[str, int], str] = {}
+    pattern = re.compile(
+        r"^analysis/([^/]+)/([^/]+)/pr_(\d+)/merge_base_([0-9a-fA-F]{7,64})\.zip$"
+    )
+    for entry in tree_response.json().get("tree", []):
+        match = pattern.match(_text(entry.get("path")))
+        if match:
+            base_commits[(f"{match.group(1)}/{match.group(2)}", int(match.group(3)))] = match.group(4).lower()
 
-    def rows() -> Iterable[dict[str, Any]]:
-        for item in decode_file_iter(bson_path.open("rb")):
+    # The BSON dump is only a few thousand records. Read it once, then fetch
+    # public .diff endpoints concurrently; the old sequential implementation
+    # made a full run take hours due to GitHub latency.
+    candidates: list[tuple[dict[str, Any], str, int, str]] = []
+    with bson_path.open("rb") as stream:
+        for item in decode_file_iter(stream):
             meta = item.get("meta") or {}
             repo = f"{item.get('org', '')}/{item.get('repo', '')}".strip("/")
             number = int(meta.get("number") or 0)
-            if not repo or not number:
-                continue
-            discussion = "\n\n".join(_text(x.get("body")) for x in item.get("comments", []) if x.get("body"))
-            reviews = "\n\n".join(_text(x.get("body")) for x in item.get("reviews", []) if x.get("body"))
-            value = _github_pr_row(client, repo, number, "PReQual", {"comments": discussion, "reviews": reviews})
-            if value:
-                yield value
+            base = base_commits.get((repo, number))
+            if repo and number and base:
+                candidates.append((item, repo, number, base))
+    if limit is not None:
+        candidates = candidates[:limit]
+
+    local = threading.local()
+
+    def fetch(candidate: tuple[dict[str, Any], str, int, str]) -> dict[str, Any] | None:
+        item, repo, number, base = candidate
+        worker_client = getattr(local, "client", None)
+        if worker_client is None:
+            worker_client = _github_client(token)
+            local.client = worker_client
+        try:
+            response = worker_client.get(
+                f"https://github.com/{repo}/pull/{number}.diff",
+                headers={"Accept": "text/plain"},
+            )
+        except httpx.HTTPError:
+            return None
+        if response.status_code != 200 or not response.text.strip():
+            return None
+        meta = item.get("meta") or {}
+        discussion = "\n\n".join(
+            _text(x.get("body")) for x in item.get("comments", []) if x.get("body")
+        )
+        reviews = "\n\n".join(
+            _text(x.get("body")) for x in item.get("reviews", []) if x.get("body")
+        )
+        return {
+            "instance_id": f"preequal-{repo.replace('/', '__')}-{number}",
+            "repo": repo,
+            "pull_number": number,
+            "base_commit": base,
+            "patch": response.text,
+            "test_patch": "",
+            "problem_statement": _text(meta.get("title")),
+            "pr_description": _text(meta.get("body")),
+            "hints_text": "\n\n".join(x for x in (discussion, reviews) if x),
+            "created_at": _text(meta.get("created_at")),
+            "language": None,
+            "license": "",
+            "meta": {"source": "PReQual"},
+        }
+
+    def rows() -> Iterable[dict[str, Any]]:
+        with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+            futures = [pool.submit(fetch, candidate) for candidate in candidates]
+            for future in as_completed(futures):
+                value = future.result()
+                if value is not None:
+                    yield value
 
     try:
-        return _write_rows(output / "PReQual" / "data.jsonl", rows(), limit)
+        return _write_rows(output / "PReQual" / "data.jsonl", rows(), None)
     finally:
         client.close()
 
@@ -260,6 +331,7 @@ def main() -> int:
     parser.add_argument("--swe-gym-limit", type=int, default=100)
     parser.add_argument("--transformers-limit", type=int, default=100)
     parser.add_argument("--preequal-limit", type=int, default=25)
+    parser.add_argument("--preequal-workers", type=int, default=12)
     parser.add_argument("--gh-date", help="YYYY-MM-DD; omit to skip GH Archive")
     parser.add_argument("--gh-hour", type=int, default=0)
     parser.add_argument("--gh-limit", type=int, default=10)
@@ -267,10 +339,20 @@ def main() -> int:
     args = parser.parse_args()
     if args.gh_hour not in range(24):
         parser.error("--gh-hour must be between 0 and 23")
+    # A non-positive limit means "all rows" for the bounded pilot flags.
+    swe_limit = args.swe_gym_limit if args.swe_gym_limit > 0 else None
+    transformers_limit = args.transformers_limit if args.transformers_limit > 0 else None
+    preequal_limit = args.preequal_limit if args.preequal_limit > 0 else None
     summary: dict[str, Any] = {}
-    summary["swe_gym_raw"] = download_swe_gym(args.output_dir, args.swe_gym_limit)
-    summary["transformers_pr"] = download_transformers_pr(args.output_dir, args.raw_dir / "transformers-pr", args.transformers_limit)
-    summary["preequal"] = download_preequal(args.output_dir, args.raw_dir / "preequal", args.preequal_limit, args.github_token)
+    summary["swe_gym_raw"] = download_swe_gym(args.output_dir, swe_limit)
+    summary["transformers_pr"] = download_transformers_pr(args.output_dir, args.raw_dir / "transformers-pr", transformers_limit)
+    summary["preequal"] = download_preequal(
+        args.output_dir,
+        args.raw_dir / "preequal",
+        preequal_limit,
+        args.github_token,
+        workers=args.preequal_workers,
+    )
     if args.gh_date:
         summary["gh_archive"] = download_gh_archive(args.output_dir, args.gh_date, args.gh_hour, args.gh_limit, args.github_token)
     else:
