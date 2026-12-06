@@ -84,6 +84,33 @@ Legacy v0.1 repository sidecars that predate `component_ranges` are reported in
 `repository_component_metadata_missing` and are split only at file boundaries;
 newly generated repository documents carry the paper-faithful component ranges.
 
+## External SWE sources
+
+`scripts/ingest_external_sources.py` normalizes three additional source families
+into the same metadata contract consumed by the clone/build pipeline:
+
+- SWE-Gym Raw (streamed from `SWE-Gym/SWE-Gym-Raw`);
+- Transformers PR and PReQual PR/review data;
+- GH Archive PullRequestEvent rows enriched with the GitHub PR API.
+
+The downloader is deliberately bounded and resumable. It writes source metadata
+under `Data/external/metadata`; raw caches are under `Data/external/raw` and can
+be deleted after the metadata and generated corpus have been backed up. GH
+Archive is streamed one hour at a time and requires an available archive hour;
+an unavailable hour is recorded as zero rows rather than treated as a complete
+corpus. `configs/external-pilot.yaml` runs the resulting rows through all three
+document families (Issue/PR, Repository, and Diff) in a separate output tree.
+
+Example pilot:
+
+```bash
+python scripts/ingest_external_sources.py \
+  --output-dir ../Data/external/metadata \
+  --raw-dir ../Data/external/raw \
+  --swe-gym-limit 100 --transformers-limit 100 --preequal-limit 25
+python scripts/run_full.py --config configs/external-pilot.yaml --workers 2
+```
+
 ## Environment
 
 The current workspace can use the existing environment:
@@ -91,6 +118,8 @@ The current workspace can use the existing environment:
 ```bash
 source /Users/rcyuh/code/base_venv/bin/activate
 python -m pip install -e /Users/rcyuh/code/VAI/Nemotron3.5-Lightning/Mid-training/Code
+# Add the external-source dependencies for the downloader:
+python -m pip install -e '/Users/rcyuh/code/VAI/Nemotron3.5-Lightning/Mid-training/Code[external]'
 ```
 
 Installation is optional while developing; commands can also use `PYTHONPATH=src python -m midtraining_data.cli` from this directory.

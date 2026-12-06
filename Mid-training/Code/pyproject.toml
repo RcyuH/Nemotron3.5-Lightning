@@ -21,6 +21,7 @@ dependencies = [
 [project.optional-dependencies]
 tokenizer = ["transformers>=4.50"]
 analysis = ["matplotlib>=3.8", "numpy>=1.26", "transformers>=4.50"]
+external = ["datasets>=3.0", "huggingface_hub>=0.27", "pymongo>=4.0"]
 test = ["pytest>=8.0"]
 
 [project.scripts]

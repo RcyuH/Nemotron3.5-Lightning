@@ -1,0 +1,59 @@
+sources:
+  metadata_paths:
+    - ../../Data/external/metadata
+  revisions:
+    SWE-Gym-Raw: external-20261206
+    Transformers-PR: external-20261206
+    PReQual: external-20261206
+    GH-Archive: external-20261206
+
+paths:
+  cloned_repo: ../../Data/external/cloned_repo
+  final_data: ../../Data/final_data/external-v01
+  auxiliary: ../../Data/auxiliary/external-v01
+  state: ../../Data/state/external-v01
+  staging: ../../Data/staging/external-v01
+  reports: ../../Data/reports/external-v01
+
+limits:
+  active_repositories: 1
+  max_repositories: 25
+  max_tasks_per_repo: 8
+  max_file_bytes: 1000000
+  max_patch_bytes: 5000000
+  estimated_document_tokens: 256000
+  clone_timeout_seconds: 1800
+  command_timeout_seconds: 300
+  min_free_disk_bytes: 8589934592
+
+github:
+  enrichment_mode: metadata_only
+
+llm:
+  enabled: false
+
+languages:
+  preferred_natural_languages: [en, vi]
+  programming_languages: [python, javascript, typescript, go, rust, java]
+
+sampling:
+  snapshots_per_repo: 1
+  max_history_windows_per_repo: 8
+  max_commits_per_history: 12
+
+quality:
+  # External source rows do not carry SPDX licenses consistently; retain the
+  # rows for a provenance review instead of silently dropping every repository.
+  license_policy: metadata_only
+  benchmark_exclusion_manifest: exclusion_swebench_verified.txt
+  minimum_connected_fraction: 0.20
+  require_connected_multi_file: true
+  exclude_secrets: true
+
+statistics:
+  count_words: true
+  count_utf8_bytes: true
+  tokenizer_calibration: false
+  tokenizer_name: nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-Base-BF16
+
+serializer_version: external-v01
