@@ -500,3 +500,20 @@ pilot is for inspection only: all first 32 repository records exceed 8K. Real
 tokenization also shows that some v0.1 documents exceed 256K despite their upstream
 estimated token budget, so production generation needs semantic splitting or an
 explicit rejection policy. No source document was modified by these pilots.
+
+### Post-generation length inspection and safety split
+
+`../Code/scripts/visualize_lengths.py` streams final JSONL records and writes
+per-sample lengths, aggregate percentiles, and a log-scale histogram. Pass the
+exact fast tokenizer used by preparation for a real limit check; the fallback
+`ceil(utf8_bytes / 4)` and word estimators are only labelled approximations.
+
+`../Code/scripts/split_samples.py` is an opt-in finalization step. Its default
+semantic strategy requires matching provenance and cuts only at structural
+boundaries: repository component ranges, Issue/PR sections, multi-file file
+blocks, and code-evolution commits. It projects byte loss spans into the
+matching auxiliary output and records parent/chunk/range metadata in
+`split_manifest.jsonl`. A single oversized structural unit is reported rather
+than cut arbitrarily. `--strategy generic` retains the old tokenizer-boundary
+fallback, but that mode intentionally has no auxiliary sidecar support and is
+not recommended for training.

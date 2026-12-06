@@ -34,6 +34,56 @@ Parquet, validation, and source-level resume. Example configs:
 Training integration remains a separate next step; the existing v0.1 corpus and
 its production-quality follow-up plan are unchanged by data prep.
 
+## Length reports and mechanical splitting
+
+The generated final JSONL can be measured without changing it. For a quick
+estimate, omit `--tokenizer`; for a context-limit decision, always pass the
+same fast tokenizer used by preparation:
+
+```bash
+source /Users/rcyuh/code/base_venv/bin/activate
+pip install -e '.[analysis]'
+python scripts/visualize_lengths.py \
+  --input ../Data/final_data \
+  --tokenizer nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-Base-BF16 \
+  --output-dir ../Data/reports/lengths-v01 \
+  --threshold 256000
+```
+
+The reader accepts canonical one-line JSONL and the legacy pretty-printed
+single-object shards present in parts of v0.1. This writes `summary.json`,
+per-sample `sample_lengths.jsonl`, and a
+paper-style log-scale `length_histogram.png`. The tokenizer is called without
+special tokens, so the count is comparable to the prep pipeline's raw text
+count. If `--tokenizer` is omitted, the report labels its estimate as
+`ceil(utf8_bytes / 4)` (or `--estimator words`) and must not be treated as an
+exact context check.
+
+To produce a separate tree using the default semantic strategy:
+
+```bash
+python scripts/split_samples.py \
+  --input ../Data/final_data \
+  --output-dir ../Data/split-256k-v01 \
+  --auxiliary-dir ../Data/auxiliary/provenance \
+  --auxiliary-output-dir ../Data/split-256k-v01/auxiliary \
+  --tokenizer nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-Base-BF16 \
+  --threshold-length 256000
+```
+
+The semantic splitter uses auxiliary structural spans and never cuts through a
+file, Issue/PR section, multi-file change, or commit.
+It projects `loss_spans` into matching auxiliary output and writes
+`split_manifest.jsonl` plus `split_report.json`. If one indivisible
+file/section/commit exceeds the limit, it reports the sample as unsplittable
+instead of cutting through it. The original files are never modified.
+
+The old tokenizer-boundary fallback is explicit and has no provenance support:
+add `--strategy generic` only when a mechanical last resort is acceptable.
+Legacy v0.1 repository sidecars that predate `component_ranges` are reported in
+`repository_component_metadata_missing` and are split only at file boundaries;
+newly generated repository documents carry the paper-faithful component ranges.
+
 ## Environment
 
 The current workspace can use the existing environment:

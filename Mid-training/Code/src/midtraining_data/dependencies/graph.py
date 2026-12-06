@@ -48,21 +48,27 @@ class DependencyGraph:
         return nx.is_connected(self.graph.subgraph(selected).to_undirected())
 
     def ordered_paths(self) -> list[str]:
+        return [path for component in self.ordered_components() for path in component]
+
+    def ordered_components(self) -> list[list[str]]:
+        """Return dependency-connected components in deterministic DFS order."""
         undirected = self.graph.to_undirected()
         components = sorted(
             nx.connected_components(undirected),
             key=lambda nodes: (-len(nodes), min(nodes)),
         )
-        output: list[str] = []
+        output: list[list[str]] = []
         for nodes in components:
             root = min(nodes)
             seen: set[str] = set()
+
+            component: list[str] = []
 
             def visit(node: str) -> None:
                 if node in seen:
                     return
                 seen.add(node)
-                output.append(node)
+                component.append(node)
                 adjacent = set(self.graph.successors(node)) | set(
                     self.graph.predecessors(node)
                 )
@@ -72,6 +78,7 @@ class DependencyGraph:
             visit(root)
             for node in sorted(nodes - seen):
                 visit(node)
+            output.append(component)
         return output
 
 

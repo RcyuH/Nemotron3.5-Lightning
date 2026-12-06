@@ -179,6 +179,7 @@ def test_patch_graph_and_all_builders(git_fixture) -> None:
     )
     assert len(repository_docs) == 1
     assert repository_docs[0].attributes["files"][:2] == ["a.py", "b.py"]
+    assert repository_docs[0].attributes["component_ranges"]
 
     steps = repository.file_history("a.py", git_fixture.target, 10)
     evolution = build_code_evolution(

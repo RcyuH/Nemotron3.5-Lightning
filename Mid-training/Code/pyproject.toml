@@ -20,6 +20,7 @@ dependencies = [
 
 [project.optional-dependencies]
 tokenizer = ["transformers>=4.50"]
+analysis = ["matplotlib>=3.8", "numpy>=1.26", "transformers>=4.50"]
 test = ["pytest>=8.0"]
 
 [project.scripts]
