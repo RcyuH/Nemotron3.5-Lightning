@@ -573,6 +573,106 @@ def test_all_bad_source_does_not_stop_following_source(
     assert validate_prepared(cfg.output)["documents"] == 1
 
 
+@pytest.mark.parametrize("num_workers,max_records", [(1, None), (2, None), (1, 1)])
+def test_missing_sidecar_shard_is_skipped_before_inventory(
+    tmp_path, tokenizer, num_workers, max_records
+):
+    cfg = config(tmp_path, num_workers=num_workers)
+    root, aux = tmp_path / "final", tmp_path / "aux"
+    # The missing shard sorts first and must not consume the pilot row budget.
+    write_jsonl(root / "a.jsonl", [{"id": "missing", "text": "Hello"}])
+    write_jsonl(root / "b.jsonl", [{"id": "good", "text": "Hello"}])
+    meta = {
+        "id": "good",
+        "text_sha256": hashlib.sha256(b"Hello").hexdigest(),
+        "loss_spans": [{"start": 0, "end": 5, "loss": True}],
+    }
+    write_jsonl(aux / "provenance/b.jsonl", [meta])
+    cfg.sources = [
+        SourceConfig(
+            name="masked",
+            format="masked_text",
+            paths=[str(root / "*.jsonl")],
+            final_root=root,
+            auxiliary_root=aux,
+            max_records=max_records,
+        )
+    ]
+    manifest = prepare(cfg)
+    stats = manifest["sources"][0]["stats"]
+    assert stats["skipped_missing_sidecar_shards"] == 1
+    assert stats["input_records"] == stats["accepted_records"] == 1
+    assert stats["dropped_errors"] == 0  # no invented sample count for an unread shard
+    report = cfg.output / "masked/rejected_shards.jsonl"
+    rejected = [json.loads(line) for line in report.read_text().splitlines()]
+    assert len(rejected) == 1
+    assert rejected[0]["path"] == str(root / "a.jsonl")
+    assert rejected[0]["sidecar_path"] == str(aux / "provenance/a.jsonl")
+    assert rejected[0]["reason"] == "missing_sidecar"
+    run = json.loads((cfg.output / "run.json").read_text())
+    assert run["inputs"][0]["skipped_shards"] == rejected
+    assert {f["path"] for f in run["inputs"][0]["files"]} == {
+        str(root / "b.jsonl"),
+        str(aux / "provenance/b.jsonl"),
+    }
+    assert validate_prepared(cfg.output)["documents"] == 1
+    assert prepare(cfg, resume=True) == manifest
+    # Restoring a previously missing sidecar changes the effective input set.
+    write_jsonl(aux / "provenance/a.jsonl", [dict(meta, id="missing")])
+    with pytest.raises(ValueError, match="fingerprint"):
+        prepare(cfg, resume=True)
+
+
+def test_all_missing_sidecars_continue_and_strict_mode_fails(tmp_path, tokenizer):
+    cfg = config(tmp_path)
+    root, aux = tmp_path / "final", tmp_path / "aux"
+    write_jsonl(root / "a.jsonl", [{"id": "missing", "text": "Hello"}])
+    write_jsonl(tmp_path / "raw.jsonl", [{"id": "good", "text": "Hello"}])
+    cfg.sources.insert(
+        0,
+        SourceConfig(
+            name="masked",
+            format="masked_text",
+            paths=[str(root / "*.jsonl")],
+            final_root=root,
+            auxiliary_root=aux,
+        ),
+    )
+    manifest = prepare(cfg)
+    stats = manifest["sources"][0]["stats"]
+    assert stats["input_records"] == stats["output_documents"] == 0
+    assert stats["skipped_missing_sidecar_shards"] == 1
+    assert validate_prepared(cfg.output)["documents"] == 1
+    assert prepare(cfg, resume=True) == manifest
+    cfg.output = tmp_path / "strict"
+    cfg.sample_error_policy = "raise"
+    with pytest.raises(FileNotFoundError):
+        prepare(cfg)
+    assert not (cfg.output / "run.json").exists()
+    assert not (cfg.output / ".prep.lock").exists()
+
+
+def test_missing_sidecar_filter_does_not_swallow_permission_errors(
+    tmp_path, monkeypatch
+):
+    from midtraining_data.prep.pipeline import filter_missing_sidecars
+
+    source = SourceConfig(
+        name="masked",
+        format="masked_text",
+        paths=["unused"],
+        final_root=tmp_path / "final",
+        auxiliary_root=tmp_path / "aux",
+    )
+
+    def denied(self, *args, **kwargs):
+        raise PermissionError("permission denied")
+
+    monkeypatch.setattr(Path, "stat", denied)
+    with pytest.raises(PermissionError):
+        filter_missing_sidecars(source, [tmp_path / "final/a.jsonl"], "skip")
+
+
 def test_log_policy_and_structured_oversize_are_explicit():
     with pytest.raises(ValueError, match="log_loss_policy"):
         SourceConfig(name="logs", format="build_ci_logs", paths=["unused"])

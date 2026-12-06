@@ -124,6 +124,23 @@ sidecar rows are rejected individually; subsequent pairs still require matching
 IDs and text checksums. This also applies to gzipped JSONL when the gzip stream is
 readable. Corrupt gzip streams or Parquet files are file-level errors and abort.
 
+For `masked_text`, a **missing whole sidecar file** is checked before input hashing
+and before applying a pilot's `max_records` limit. With `sample_error_policy: skip`,
+the entire corresponding text shard is skipped: its text is never treated as
+fully supervised text without masks. The parent emits an ERROR log and records
+the text path, expected sidecar path and reason in each source's
+`rejected_shards.jsonl`. The receipt/manifest counter
+`skipped_missing_sidecar_shards` counts skipped files, not samples; the skipped
+files are not read, so their samples are not included in `input_records` or
+`dropped_errors`. Pilot row limits apply to the remaining paired shards.
+
+The skipped-shard list is also part of `run.json` and its fingerprint. Restoring
+a missing sidecar changes the run identity and requires a new output directory.
+If all shards in a source lack sidecars, that source publishes an empty receipt
+and the pipeline continues to the next source. Under `sample_error_policy: raise`,
+a missing sidecar still aborts. Permission errors, non-file sidecar paths and
+inputs disappearing after preflight are not covered by this exception.
+
 `oversize: error` raises a sample error: under `skip` it is logged and rejected;
 under `raise` it stops the run. Explicit `drop` and raw-text `split_raw` keep their
 existing behavior. `dropped_errors` counts sample errors in receipt/manifest stats;
@@ -135,7 +152,8 @@ and a warning, allowing later sources to proceed even if `allow_empty` is false.
 Exclude such zero-document sources when configuring the training blend.
 `allow_empty` still controls error-free sources with no trainable documents.
 
-Configuration/tokenizer-loading failures, unreadable or missing files, output/DB
+Configuration/tokenizer-loading failures, unreadable or missing files (except
+sidecars absent at the preflight described above), output/DB
 I/O errors, memory exhaustion, worker-process death, changed inputs and packing
 invariant failures remain fatal. Output validation remains strict; it never skips
 corrupted prepared records. Code/policy changes require a new output directory.
@@ -313,6 +331,7 @@ prepared/<run>/
     part-000000.provenance.jsonl  # per-pack source IDs, ranges, token/mask hashes
     packing_metadata.json         # Bridge list-form metadata for padded cu_seqlens
     rejected.jsonl               # IDs/locations/reasons, not entire source text
+    rejected_shards.jsonl        # Whole input shards skipped for missing sidecars
     receipt.json                 # output checksums and exact counts
 ```
 
@@ -384,6 +403,10 @@ alignment, duplicate/oversized samples, invalid chats/CI spans, fully rejected
 sources, serial/parallel rejection parity and strict-mode fallback. Memory/I/O
 failures and broken worker pools are verified to propagate rather than becoming
 sample rejections.
+
+After adding missing-sidecar preflight, 46 prep tests passed. Additional cases
+cover full and pilot runs, 1/2 workers, all-sidecars-missing sources, strict mode,
+resume identity after sidecar restoration and propagation of permission errors.
 
 Multiprocessing verification: 32 prep tests passed with the local Base tokenizer.
 A separate offline CLI smoke test using `scripts/prep.py --num-workers 2` (under

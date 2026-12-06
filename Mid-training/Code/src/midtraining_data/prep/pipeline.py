@@ -8,6 +8,7 @@ import os
 import random
 import shutil
 import sqlite3
+import stat
 import tempfile
 import time
 from contextlib import closing
@@ -70,6 +71,39 @@ def inventory(paths: list[Path]) -> list[dict]:
             }
         )
     return result
+
+
+def filter_missing_sidecars(source: SourceConfig, paths: list[Path], policy: str):
+    """Skip whole unpaired input shards before inventory or pilot row counting.
+
+    Only absence is recoverable here. Permission errors, non-files and files
+    disappearing after this preflight remain fatal.
+    """
+    if source.format != "masked_text":
+        return paths, []
+    kept, skipped = [], []
+    for path in paths:
+        sidecar = sidecar_path(source, path)
+        try:
+            info = sidecar.stat()
+        except FileNotFoundError:
+            if policy != "skip":
+                raise
+            record = {
+                "source_name": source.name,
+                "path": str(path),
+                "sidecar_path": str(sidecar),
+                "reason": "missing_sidecar",
+                "error_type": "FileNotFoundError",
+                "error": "Required loss-mask sidecar is missing; entire input shard skipped",
+            }
+            skipped.append(record)
+            logger.error("Skipping input shard %s: missing sidecar %s", path, sidecar)
+            continue
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"Sidecar is not a regular file: {sidecar}")
+        kept.append(path)
+    return kept, skipped
 
 
 def load_tokenizer(cfg: PrepConfig):
@@ -152,11 +186,17 @@ def _prepare_locked(cfg: PrepConfig, *, resume: bool) -> dict:
     tokenizer, tokenizer_info = load_tokenizer(cfg)
     template = template_text(cfg)
     source_paths = {}
+    skipped_shards = {}
     inputs = []
     for source in cfg.sources:
         if not source.enabled:
             continue
         paths = discover(source)
+        if any(p.is_relative_to(cfg.output) for p in paths):
+            raise ValueError("Inputs must be outside the output directory")
+        paths, skipped_shards[source.name] = filter_missing_sidecars(
+            source, paths, cfg.sample_error_policy
+        )
         if source.max_records is not None:
             # A pilot must not hash an entire multi-terabyte corpus to read 32 rows.
             # Freeze only the deterministic prefix of files that will be consumed.
@@ -173,8 +213,6 @@ def _prepare_locked(cfg: PrepConfig, *, resume: bool) -> dict:
                 if remaining <= 0:
                     break
             paths = selected
-        if any(p.is_relative_to(cfg.output) for p in paths):
-            raise ValueError("Inputs must be outside the output directory")
         source_paths[source.name] = paths
         files = paths + (
             [sidecar_path(source, p) for p in paths]
@@ -182,7 +220,13 @@ def _prepare_locked(cfg: PrepConfig, *, resume: bool) -> dict:
             else []
         )
         logger.info("Hashing %d input files for %s", len(files), source.name)
-        inputs.append({"source": source.name, "files": inventory(files)})
+        inputs.append(
+            {
+                "source": source.name,
+                "files": inventory(files),
+                "skipped_shards": skipped_shards[source.name],
+            }
+        )
     code = {p.name: file_sha256(p) for p in sorted(Path(__file__).parent.glob("*.py"))}
     contract = {
         "format_version": FORMAT_VERSION,
@@ -245,6 +289,7 @@ def _prepare_locked(cfg: PrepConfig, *, resume: bool) -> dict:
                         cfg,
                         tokenizer,
                         builder,
+                        skipped_shards[source.name],
                     )
                     # Check inputs still have the size/mtime that was fingerprinted.
                     for source_input in inputs:
@@ -327,6 +372,7 @@ def prepare_source(
     cfg: PrepConfig,
     tokenizer,
     builder,
+    skipped_shards: list[dict],
 ) -> dict:
     started = time.monotonic()
     stats = {
@@ -337,6 +383,7 @@ def prepare_source(
         "dropped_no_targets": 0,
         "dropped_errors": 0,
         "dropped_duplicate_ids": 0,
+        "skipped_missing_sidecar_shards": len(skipped_shards),
         "split_records": 0,
         "boundary_masked_tokens": 0,
         "zero_offset_tokens": 0,
@@ -355,6 +402,9 @@ def prepare_source(
         buffer, buffered_tokens = [], 0
 
     try:
+        with (stage / "rejected_shards.jsonl").open("w", encoding="utf-8") as stream:
+            for record in skipped_shards:
+                stream.write(json.dumps(record, ensure_ascii=False) + "\n")
         with (
             (stage / "rejected.jsonl").open("w", encoding="utf-8") as rejected,
             closing(
@@ -475,9 +525,11 @@ def prepare_source(
             flush()
             stats.update(writer.close())
         if not stats["output_documents"] and not source.allow_empty:
-            if cfg.sample_error_policy == "skip" and stats["dropped_errors"]:
+            if cfg.sample_error_policy == "skip" and (
+                stats["dropped_errors"] or skipped_shards
+            ):
                 logger.warning(
-                    "Source %s has no trainable documents after sample errors; publishing an empty receipt",
+                    "Source %s has no trainable documents after sample/shard errors; publishing an empty receipt",
                     source.name,
                 )
             else:

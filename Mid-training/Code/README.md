@@ -18,7 +18,10 @@ operates at completed-source granularity, so partition very large runs explicitl
 Sample failures now default to `sample_error_policy: skip`: they are logged and
 recorded in each source's `rejected.jsonl`, while good samples continue through
 prep. Set `sample_error_policy: raise` for fail-fast debugging. Infrastructure
-errors still abort the run.
+errors still abort the run. Missing whole loss-mask sidecars are a specific
+recoverable case under `skip`: prep skips the corresponding text shards before
+hashing and records them in `rejected_shards.jsonl`; it never trains those texts
+without their masks.
 See
 [DATA_PREP.md](DATA_PREP.md) for raw replay, complete agent trajectories,
 `text + auxiliary` inputs, the provisional Build/CI adapter, Bridge-compatible
