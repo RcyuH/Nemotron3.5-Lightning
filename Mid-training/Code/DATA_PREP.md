@@ -257,7 +257,7 @@ globs are sorted deterministically. Dataset downloading is a separate step.
 | `raw_text` | `text`; optional `id` | All text tokens, excluding document-start tokens without a preceding input |
 | `masked_text` | `id`, `text`, and matching auxiliary sidecar | Preserve the supplied UTF-8 byte `loss_spans` |
 | `messages` | OpenAI-style `messages`; optional `tools` | Every assistant turn including reasoning already present, tool calls, and assistant delimiters |
-| `build_ci_logs` | `text`; optional `id`; inline spans when requested | Explicit `all_text` or `explicit_spans` policy required |
+| `build_ci_logs` | `text`; optional `id`; inline `masked_spans` or `loss_spans` according to policy | `masked_spans`: character ranges excluded from loss; legacy `all_text`/`explicit_spans` also supported |
 
 Use source fields `text_field`, `id_field`, `messages_field`, `tools_field` to map
 different column names. For SWE-Zero/Hero use `messages_field: trajectory` and
@@ -350,22 +350,98 @@ loss flag follows the last text token, so an entirely masked document does not
 become an EOS-only training example. `append_eos` can override the source default.
 EOS is read from the actual tokenizer and recorded; no ID such as 2 is hardcoded.
 
-### Build and CI logs: provisional adapter
+### Build and CI logs: text + masked character spans
 
-This is a separate source type. There is **no LogHub/GHALogs downloader, 120/16
-window construction, timestamp/hostname detector, workflow-history reconstruction,
-or LLM diagnosis generation** in this release. Those will be completed when the
-actual input datasets arrive.
+The Build/CI adapter accepts the supplied `text` and `masked_spans` schema without
+chat formatting or an auxiliary sidecar. Set the policy explicitly:
 
-For a preconstructed log sample with known masking:
-
-```json
-{"id":"log-1","text":"context\ntarget\n","loss_spans":[{"start":0,"end":8,"loss":false},{"start":8,"end":15,"loss":true}]}
+```yaml
+- name: build_ci_logs
+  format: build_ci_logs
+  paths: [/data/build-ci/*.jsonl]
+  text_field: text
+  id_field: id
+  log_loss_policy: masked_spans
+  masked_spans_field: masked_spans
+  append_eos: true
+  oversize: error
 ```
 
-Use `log_loss_policy: explicit_spans`. Use `all_text` only when deliberately
-choosing full-text loss; it is not presented as reproducing the paper. The log
-source in example configs is disabled until real inputs are supplied.
+A complete offline example is `configs/prep-build-ci.yaml`. Replace its input,
+output and tokenizer paths and match sequence length/CP/TP/SP to the other sources
+you intend to train together. It processes all records by default; use
+`max_records` on the source for a pilot. From `Mid-training`:
+
+```bash
+mkdir -p logs
+"$PYTHON" -u Code/scripts/prep.py run \
+  --config Code/configs/prep-build-ci.yaml --num-workers 8 --progress log \
+  > logs/build-ci.manifest.json 2> logs/build-ci.log
+```
+
+Input example:
+
+```json
+{"id":"log-1","text":"[12:00] Build passed","masked_spans":[[0,8]]}
+```
+
+Here `[12:00] ` remains in the model context but receives no direct loss; `Build
+passed` is trainable. Every pair is a zero-based **Unicode code-point** interval
+`[start, end)` into the decoded Python string (`text[start:end]`), with an exclusive
+end. Offsets are not UTF-8 bytes, token indices, UTF-16 units or grapheme clusters.
+The adapter never strips text, normalizes Unicode, replaces newlines, or inserts
+headers. Thus CRLF, emoji and Vietnamese characters retain their original offsets.
+
+The intervals describe only **masked** regions. Their complement is supervised.
+Internally they are validated, sorted, and overlapping/adjacent intervals merged,
+then converted into a complete UTF-8-byte loss partition for the existing shared
+masking implementation. The whole text is tokenized once. A token is supervised
+only when its complete offset interval lies outside all masked regions; boundary
+straddlers and zero-width-offset tokens are masked conservatively. Original token
+IDs are retained. Packing later shifts the mask once per document for Bridge.
+
+- An empty list `[]` means no character spans are excluded (zero-width tokenizer
+  offsets are still masked). It is different from a missing/null field.
+- Empty intervals `[i, i]` are valid no-ops. Duplicate/unsorted intervals are safe
+  and merged deterministically.
+- Offsets must be integers, not bool, and satisfy
+  `0 <= start <= end <= len(text)`. Invalid/missing spans are sample errors;
+  `sample_error_policy: skip` records them and continues, `raise` stops.
+- An entirely masked sample is rejected as `no_trainable_targets`; appended EOS
+  does not create an EOS-only example. EOS supervision follows the final text
+  token's mask. `append_eos: false` disables appending EOS.
+- No automatic text splitting or truncation is introduced. Overlength Build/CI
+  records follow `oversize: error|drop`; `split_raw` remains restricted to raw text.
+- Extra input fields do not become training text or override the configured loss
+  policy. `id` is preserved; if absent, the existing path/row-derived ID is used.
+
+Provenance records the text hash, character-offset convention, input/merged span
+counts, total masked characters and normalized span hash. It avoids repeating a
+potentially very large span list in every output provenance record. The existing
+input-file hashes still identify the exact raw records. JSONL, gzipped JSONL and
+Parquet use the same adapter, with deterministic serial/multiprocess results.
+The packed schema and visualization notebook are unchanged: masked log regions
+show red and supervised log content shows green.
+
+The older policies remain available: `explicit_spans` expects a complete inline
+`loss_spans` partition in **UTF-8 bytes**, and `all_text` deliberately ignores span
+fields and supervises all text tokens. Do not select `all_text` for the supplied
+masked dataset. Selecting `masked_spans` requires no separate sidecar file.
+
+This implements preparation of already-collected logs, not log downloading,
+window construction, timestamp detection, workflow reconstruction or LLM labeling.
+
+Verification: 107 prep/packing/notebook tests passed after adding this adapter.
+Coverage includes Unicode/emoji/CRLF offsets, exclusive endpoints, union of spans,
+invalid/missing fields, zero-width token offsets, boundary masking, EOS behavior,
+custom field names and serial/2-worker output parity. The supplied 10-record
+Build/CI sample was prepared offline with the real Base tokenizer and 2 workers:
+10 accepted documents, 10 packs, 1,782,375 model tokens and 872,051 supervised
+tokens, with no rejected records. Output validation passed, and all packed
+token/target-mask hashes matched a separate character-occupancy mask calculation.
+These samples are approximately 178K tokens each, so two cannot fit together in
+a 262,144-token pack; the resulting 67.99% efficiency is expected for this pilot.
+The user-supplied logs and generated pilot are local-only, not checked into Git.
 
 ## Packing contract
 

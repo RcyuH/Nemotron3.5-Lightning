@@ -33,7 +33,8 @@ class SourceConfig(StrictModel):
     # For masked_text, sidecars mirror each path relative to final_root.
     final_root: Path | None = None
     auxiliary_root: Path | None = None
-    log_loss_policy: Literal["all_text", "explicit_spans"] | None = None
+    log_loss_policy: Literal["all_text", "explicit_spans", "masked_spans"] | None = None
+    masked_spans_field: str = "masked_spans"
     append_eos: bool | None = None  # default true for text, false for messages
     oversize: Literal["error", "drop", "split_raw"] = "error"
     max_records: int | None = Field(default=None, gt=0)

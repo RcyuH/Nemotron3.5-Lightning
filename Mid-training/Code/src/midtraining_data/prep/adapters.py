@@ -10,6 +10,7 @@ from pathlib import Path
 import pyarrow.parquet as pq
 
 from .config import SourceConfig
+from .build_ci import masked_char_spans
 from .errors import InvalidRecord
 from .masks import TokenDocument, append_eos, tokenize_text
 
@@ -234,7 +235,13 @@ def build_document(
             )
         elif source.format == "build_ci_logs":
             provenance["log_loss_policy"] = source.log_loss_policy
-            if source.log_loss_policy == "explicit_spans":
+            if source.log_loss_policy == "masked_spans":
+                spans, span_stats = masked_char_spans(
+                    text, row.get(source.masked_spans_field)
+                )
+                provenance.update(span_stats)
+                provenance["masked_spans_field"] = source.masked_spans_field
+            elif source.log_loss_policy == "explicit_spans":
                 spans = row.get("loss_spans")
                 if spans is None:
                     raise ValueError(

@@ -1,0 +1,35 @@
+# Offline example. Replace these absolute paths for your server before running.
+output: /data/prepared/build-ci-v1
+tokenizer:
+  name: /data/tokenizers/lightning35-base
+  local_files_only: true
+sequence_length: 262144
+context_parallel_size: 2
+tensor_parallel_size: 2
+sequence_parallel: true
+num_workers: 8
+max_in_flight: 16
+max_in_flight_bytes: 67108864
+sample_error_policy: skip
+progress: auto
+progress_interval_seconds: 10
+packing_algorithm: first_fit_decreasing
+packing_buffer_tokens: 1048576
+packing_buffer_documents: 64
+packing_min_fill_ratio: 0.95
+packing_carry_tokens: 4194304
+packing_carry_documents: 16384
+packs_per_shard: 16
+row_group_size: 1
+seed: 1234
+sources:
+  - name: build_ci_logs
+    format: build_ci_logs
+    paths: [/data/build-ci/*.jsonl]
+    text_field: text
+    id_field: id
+    log_loss_policy: masked_spans
+    masked_spans_field: masked_spans
+    append_eos: true
+    oversize: error
+    # No max_records: process all input rows. Set a small value for a pilot.

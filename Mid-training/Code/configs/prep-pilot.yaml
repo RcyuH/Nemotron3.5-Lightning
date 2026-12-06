@@ -79,5 +79,5 @@ sources:
     enabled: false
     format: build_ci_logs
     paths: [../../Data/build_ci/*.jsonl]
-    log_loss_policy: explicit_spans
+    log_loss_policy: masked_spans # [start, end) character offsets to exclude from loss.
     oversize: error

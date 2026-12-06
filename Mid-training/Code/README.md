@@ -39,11 +39,17 @@ green supervised targets. The notebook checks boundaries, padding, token/mask
 hashes and packing counts; it runs offline with a local tokenizer.
 See
 [DATA_PREP.md](DATA_PREP.md) for raw replay, complete agent trajectories,
-`text + auxiliary` inputs, the provisional Build/CI adapter, Bridge-compatible
+`text + auxiliary` inputs, the Build/CI character-span adapter, Bridge-compatible
 Parquet, validation, and source-level resume. Example configs:
 `configs/prep-pilot.yaml` (8K) and `configs/prep-pilot-256k.yaml` (256K).
 Training integration remains a separate next step; the existing v0.1 corpus and
 its production-quality follow-up plan are unchanged by data prep.
+
+Build/CI logs with `text` and `masked_spans` are supported using
+`format: build_ci_logs` and `log_loss_policy: masked_spans`. Pairs `[start, end)`
+are Unicode character ranges excluded from loss; all remaining text is trainable.
+No auxiliary sidecar is required. See `configs/prep-build-ci.yaml` for an offline
+example and `DATA_PREP.md` for Unicode, validation and EOS semantics.
 
 ## Length reports and mechanical splitting
 

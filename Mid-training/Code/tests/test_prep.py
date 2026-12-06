@@ -705,6 +705,76 @@ def test_missing_sidecar_filter_does_not_swallow_permission_errors(
         filter_missing_sidecars(source, [tmp_path / "final/a.jsonl"], "skip")
 
 
+@pytest.mark.parametrize("num_workers", [1, 2])
+def test_build_ci_character_masks_roundtrip_and_error_skip(
+    tmp_path, tokenizer, num_workers
+):
+    cfg = config(tmp_path, num_workers=num_workers)
+    text = "[00:01] Xin chào Việt Nam 😀\r\nBuild PASS"
+    spans = [[0, 8], [text.index("😀"), text.index("😀") + 1]]
+    rows = [
+        {"id": "ci-good", "text": text, "masked_spans": spans},
+        {"id": "ci-bad", "text": text, "masked_spans": [[0, len(text) + 1]]},
+        {"id": "ci-missing", "text": text},
+        {"id": "ci-all-masked", "text": text, "masked_spans": [[0, len(text)]]},
+        {"id": "ci-no-mask", "text": "Build PASS", "masked_spans": []},
+    ]
+    write_jsonl(tmp_path / "ci.jsonl", rows)
+    source = SourceConfig(
+        name="ci",
+        format="build_ci_logs",
+        paths=[str(tmp_path / "ci.jsonl")],
+        log_loss_policy="masked_spans",
+    )
+    cfg.sources = [source]
+    doc = build_document(rows[0], None, {}, source, tokenizer, "unused")
+    encoded = tokenizer(text, add_special_tokens=False, return_offsets_mapping=True)
+    expected_mask = [
+        int(b > a and not any(a < y and b > x for x, y in spans))
+        for a, b in encoded["offset_mapping"]
+    ]
+    assert doc.input_ids == encoded["input_ids"] + [tokenizer.eos_token_id]
+    assert doc.token_mask == expected_mask + [expected_mask[-1]]
+    assert doc.provenance["masked_characters"] == 9
+    full = build_document(rows[3], None, {}, source, tokenizer, "unused")
+    assert not any(full.token_mask)  # EOS cannot create an artificial target.
+    trailing = build_document(
+        {"id": "tail", "text": text, "masked_spans": [[8, len(text)]]},
+        None,
+        {},
+        source,
+        tokenizer,
+        "unused",
+    )
+    assert trailing.token_mask[-1] == 0
+    manifest = prepare(cfg)
+    stats = manifest["sources"][0]["stats"]
+    assert stats["accepted_records"] == 2 and stats["dropped_errors"] == 2
+    assert stats["dropped_no_targets"] == 1
+    assert validate_prepared(cfg.output)["documents"] == 2
+    assert prepare(cfg, resume=True) == manifest
+    if num_workers == 2:
+        serial = cfg.model_copy(
+            update={"output": tmp_path / "serial", "num_workers": 1}
+        )
+        assert prepare(serial)["sources"] == manifest["sources"]
+        for p in (cfg.output / "ci").iterdir():
+            if p.name != "receipt.json":
+                assert p.read_bytes() == (serial.output / "ci" / p.name).read_bytes()
+    renamed = source.model_copy(
+        update={"text_field": "log", "masked_spans_field": "ignore"}
+    )
+    mapped = build_document(
+        {"id": "custom", "log": text, "ignore": spans},
+        None,
+        {},
+        renamed,
+        tokenizer,
+        "unused",
+    )
+    assert mapped.input_ids == doc.input_ids and mapped.token_mask == doc.token_mask
+
+
 def test_log_policy_and_structured_oversize_are_explicit():
     with pytest.raises(ValueError, match="log_loss_policy"):
         SourceConfig(name="logs", format="build_ci_logs", paths=["unused"])
