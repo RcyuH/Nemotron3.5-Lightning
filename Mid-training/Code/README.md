@@ -26,6 +26,11 @@ Prep progress defaults to `progress: auto`: a Rich bar on terminal stderr or
 periodic plain lines in redirected logs. Use `--progress log` and `tail -f` on
 your log file to monitor sidecar checks, hashing and sample processing. Manifest
 JSON on stdout remains clean.
+To inspect packed output, open
+[`notebooks/inspect_packed_data.ipynb`](notebooks/inspect_packed_data.ipynb): choose a
+shard or folder, sample a random pack and view text with red masked targets and
+green supervised targets. The notebook checks boundaries, padding, token/mask
+hashes and packing counts; it runs offline with a local tokenizer.
 See
 [DATA_PREP.md](DATA_PREP.md) for raw replay, complete agent trajectories,
 `text + auxiliary` inputs, the provisional Build/CI adapter, Bridge-compatible

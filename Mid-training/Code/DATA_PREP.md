@@ -97,6 +97,42 @@ run multiple writers against the same output directory. Worker/queue settings
 are part of the run fingerprint: changing them (or upgrading from the older prep
 implementation) requires a new output directory, rather than resuming old output.
 
+## Visual inspection notebook
+
+For visual inspection **after packing**, open
+[`notebooks/inspect_packed_data.ipynb`](notebooks/inspect_packed_data.ipynb).
+Set `INPUT_PATH` to one shard, a source directory or a whole run. The notebook
+uniformly picks a random pack across rows, reads only its Parquet row group,
+and uses the saved local tokenizer. It can also inspect a copied standalone
+shard with an explicit `TOKENIZER_PATH`. All core inspector code is embedded in
+the notebook; no installation of this project is needed for that inspection.
+
+Text is colored red for masked targets and green for supervised targets, applying
+the required per-document label shift. Document boundaries, first-token context,
+padding, special tokens and a detailed token table are shown. The default view
+is a 4,096-token window; optional widgets page through a pack or pick another one,
+and optional export saves the complete pack as escaped HTML plus decoded text.
+Unicode byte-token boundaries can affect decoding individual colored spans; the
+notebook also provides continuous decoding for comparison.
+
+Checks cover token ranges, binary masks, lengths/boundaries, alignment/capacity,
+zero padding/boundary loss, provenance token/mask hashes and aggregate counts.
+Missing provenance/run metadata produces `SKIP`, not a false `PASS`. It includes
+optional random/all-pack auditing and a separate opt-in call to the full pipeline
+validator for file checksums and run-wide counts. Full auditing can be expensive;
+start with a small random subset. Inspection does not modify prepared data.
+
+The notebook needs Jupyter/IPython, PyArrow and Transformers in the prebuilt
+offline environment; `ipywidgets` is optional. Tokenizer loading is local-only.
+Inspect completed shards, not active writes or half-written staging directories.
+
+Verification: the notebook was executed end-to-end in a Jupyter kernel against
+the real local 256K pilot (13 packs), including all-pack audit, the full pipeline
+validator, HTML/text export and widget callbacks. All 13 pack audits passed.
+Four focused tests in `tests/test_packed_notebook.py` additionally exercise row
+selection, per-document mask shifting, HTML escaping, corrupt data detection and
+missing-metadata reporting. Delivered notebook cells contain no saved data output.
+
 ## Progress monitoring
 
 Progress uses the existing Rich dependency; no extra installation is needed.
