@@ -22,6 +22,10 @@ errors still abort the run. Missing whole loss-mask sidecars are a specific
 recoverable case under `skip`: prep skips the corresponding text shards before
 hashing and records them in `rejected_shards.jsonl`; it never trains those texts
 without their masks.
+Prep progress defaults to `progress: auto`: a Rich bar on terminal stderr or
+periodic plain lines in redirected logs. Use `--progress log` and `tail -f` on
+your log file to monitor sidecar checks, hashing and sample processing. Manifest
+JSON on stdout remains clean.
 See
 [DATA_PREP.md](DATA_PREP.md) for raw replay, complete agent trajectories,
 `text + auxiliary` inputs, the provisional Build/CI adapter, Bridge-compatible

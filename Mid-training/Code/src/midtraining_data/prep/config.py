@@ -71,6 +71,8 @@ class PrepConfig(StrictModel):
     packing_buffer_tokens: int = Field(default=1048576, ge=16)
     packing_buffer_documents: int = Field(default=1024, ge=1)
     num_workers: int = Field(default=1, ge=1)
+    progress: Literal["auto", "bar", "log", "off"] = "auto"
+    progress_interval_seconds: float = Field(default=10.0, gt=0, allow_inf_nan=False)
     sample_error_policy: Literal["skip", "raise"] = "skip"
     max_in_flight: int | None = Field(default=None, ge=1)
     max_in_flight_bytes: int = Field(default=64 * 1024 * 1024, ge=1)

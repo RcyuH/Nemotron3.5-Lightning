@@ -97,6 +97,59 @@ run multiple writers against the same output directory. Worker/queue settings
 are part of the run fingerprint: changing them (or upgrading from the older prep
 implementation) requires a new output directory, rather than resuming old output.
 
+## Progress monitoring
+
+Progress uses the existing Rich dependency; no extra installation is needed.
+Top-level settings:
+
+```yaml
+progress: auto
+progress_interval_seconds: 10
+```
+
+`auto` displays a live bar when stderr is a terminal and plain periodic lines when
+redirected to a file. `bar` forces terminal output, `log` forces plain lines, and
+`off` disables progress displays (ordinary warnings/errors remain). The CLI flag
+`--progress auto|bar|log|off` overrides YAML. Progress goes only to **stderr**;
+stdout remains the final JSON manifest. Workers do not create progress bars.
+
+Three phases are reported per source:
+
+- `Sidecars`: checked shard count, percentage/ETA and missing-sidecar count.
+- `Hash`: bytes hashed, percentage/ETA, average bytes/s and current filename.
+  Byte counts update inside each file, including very large input shards.
+- `Prep`: consumed sample count, average samples/s, accepted/rejected/error
+  counts, packs created, packed model tokens and missing-sidecar shards. Rejected
+  samples advance progress too. `packed_tokens` excludes documents still waiting
+  in the packing buffer. Rejection counts are per sample; missing-sidecar counts
+  are per whole input shard.
+
+Sample totals are unknown for streaming input. Prep deliberately shows no overall
+sample percentage or ETA instead of making a second pass over a large corpus.
+Rates include time spent waiting for ordered worker results and packing. Log
+updates are emitted at most once per configured interval as work advances, plus
+phase start/end; this is not a heartbeat during a stalled read or one long-running
+document. Hashing and sidecar phases have known totals. Terminal bars refresh at
+2 Hz; the configured interval controls plain log output.
+
+From `Mid-training` (using your own server config):
+
+```bash
+mkdir -p logs
+"$PYTHON" -u Code/scripts/prep.py run \
+  --config Code/configs/prep-server.yaml --progress log \
+  > logs/prep-full.manifest.json 2> logs/prep-full.log
+
+# In another terminal:
+tail -f logs/prep-full.log
+```
+
+For a live terminal bar, omit the `2> ...` redirect and use `--progress auto`.
+The display settings are excluded from run identity, so changing only the mode
+or update interval is compatible with `--resume` within this code version.
+Upgrading implementation code still changes the fingerprint and requires a new
+output directory if the old directory already contains a run.
+
 ## Supported inputs
 
 ### Sample error policy
@@ -380,11 +433,11 @@ validated. Those belong to the deferred training work.
 ## Tests
 
 ```bash
-PYTHONPATH=src /Users/rcyuh/code/base_venv/bin/python -m pytest tests/test_prep.py tests/test_prep_parallel.py -q
+PYTHONPATH=src /Users/rcyuh/code/base_venv/bin/python -m pytest tests/test_prep.py tests/test_prep_parallel.py tests/test_prep_progress.py -q
 
 # Include real-Base-tokenizer integration checks without network access:
 MIDTRAINING_TEST_TOKENIZER="$PWD/../Data/prepared/pilot-8k-v1/tokenizer" \
-  PYTHONPATH=src /Users/rcyuh/code/base_venv/bin/python -m pytest tests/test_prep.py tests/test_prep_parallel.py -q
+  PYTHONPATH=src /Users/rcyuh/code/base_venv/bin/python -m pytest tests/test_prep.py tests/test_prep_parallel.py tests/test_prep_progress.py -q
 ```
 
 Tests cover Unicode spans, boundary-straddling tokens, complete multi-turn/tool
@@ -407,6 +460,12 @@ sample rejections.
 After adding missing-sidecar preflight, 46 prep tests passed. Additional cases
 cover full and pilot runs, 1/2 workers, all-sidecars-missing sources, strict mode,
 resume identity after sidecar restoration and propagation of permission errors.
+
+With progress reporting, 52 prep tests passed, including byte-count accuracy,
+log throttling, terminal cleanup on failure, rejected-sample progress and resuming
+with different display settings. An offline CLI smoke test with the real Base
+tokenizer and 2 workers verified clean JSON stdout, plain progress on stderr,
+sample skipping, output validation and `log` to `off` resume.
 
 Multiprocessing verification: 32 prep tests passed with the local Base tokenizer.
 A separate offline CLI smoke test using `scripts/prep.py --num-workers 2` (under

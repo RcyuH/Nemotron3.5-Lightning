@@ -12,6 +12,8 @@ packing_buffer_tokens: 131072
 packing_buffer_documents: 128
 num_workers: 1 # Set e.g. 16 on a CPU server; defaults to the in-process path.
 sample_error_policy: skip # Log/reject bad samples and continue; "raise" for debugging.
+progress: auto # Terminal bar; periodic plain lines when stderr is redirected.
+progress_interval_seconds: 10 # Log-mode update interval while work advances.
 max_in_flight: null # null = 2 * num_workers
 max_in_flight_bytes: 67108864 # Serialized input budget, not total RAM.
 packs_per_shard: 32

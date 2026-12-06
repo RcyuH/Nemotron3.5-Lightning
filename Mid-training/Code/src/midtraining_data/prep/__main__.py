@@ -21,6 +21,11 @@ def main():
         "--num-workers", type=int, help="Override CPU document workers in YAML"
     )
     run.add_argument(
+        "--progress",
+        choices=["auto", "bar", "log", "off"],
+        help="Progress on stderr: terminal bar, periodic log lines, or off",
+    )
+    run.add_argument(
         "--resume",
         action="store_true",
         help="Verify and reuse completed sources from an identical run",
@@ -38,12 +43,14 @@ def main():
     )
     if args.command == "run":
         cfg = load_prep_config(args.config)
+        overrides = {}
         if args.num_workers is not None:
             if args.num_workers < 1:
                 parser.error("num-workers must be positive")
-            cfg = PrepConfig.model_validate(
-                {**cfg.model_dump(), "num_workers": args.num_workers}
-            )
+            overrides["num_workers"] = args.num_workers
+        if args.progress is not None:
+            overrides["progress"] = args.progress
+        cfg = PrepConfig.model_validate({**cfg.model_dump(), **overrides})
         result = prepare(cfg, resume=args.resume)
     elif args.command == "validate":
         result = validate_prepared(args.output)

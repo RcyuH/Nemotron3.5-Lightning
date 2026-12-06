@@ -23,15 +23,18 @@ from .errors import SampleFailure
 from .masks import split_raw_document
 from .packing import PackedWriter, digest_json, model_slots, pack_buffer
 from .parallel import document_builder
+from .progress import PrepProgress
 
 logger = logging.getLogger(__name__)
 
 
-def file_sha256(path: Path) -> str:
+def file_sha256(path: Path, *, on_chunk=None) -> str:
     h = hashlib.sha256()
     with path.open("rb") as stream:
         for chunk in iter(lambda: stream.read(8 * 1024 * 1024), b""):
             h.update(chunk)
+            if on_chunk is not None:
+                on_chunk(len(chunk))
     return h.hexdigest()
 
 
@@ -52,28 +55,51 @@ def discover(source: SourceConfig) -> list[Path]:
     return sorted(paths)
 
 
-def inventory(paths: list[Path]) -> list[dict]:
+def inventory(
+    paths: list[Path], *, progress_mode="off", interval=10.0, source=""
+) -> list[dict]:
     result = []
-    for path in paths:
-        before = path.stat()
-        digest = file_sha256(path)
-        after = path.stat()
-        if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
-            raise ValueError(
-                f"Input changed while hashing: {path}; use completed immutable shards"
+    snapshots = [(path, path.stat()) for path in paths]
+    details = {"files": f"0/{len(paths)}", "file": "-"}
+    with PrepProgress(
+        f"Hash {source}",
+        mode=progress_mode,
+        interval=interval,
+        total=sum(s.st_size for _, s in snapshots),
+        unit="bytes",
+        metrics=lambda: details,
+    ) as progress:
+        for path, before in snapshots:
+            details["file"] = path.name
+            digest = file_sha256(path, on_chunk=progress.advance)
+            after = path.stat()
+            if (before.st_size, before.st_mtime_ns) != (
+                after.st_size,
+                after.st_mtime_ns,
+            ):
+                raise ValueError(
+                    f"Input changed while hashing: {path}; use completed immutable shards"
+                )
+            result.append(
+                {
+                    "path": str(path),
+                    "bytes": after.st_size,
+                    "mtime_ns": after.st_mtime_ns,
+                    "sha256": digest,
+                }
             )
-        result.append(
-            {
-                "path": str(path),
-                "bytes": after.st_size,
-                "mtime_ns": after.st_mtime_ns,
-                "sha256": digest,
-            }
-        )
+            details["files"] = f"{len(result)}/{len(paths)}"
     return result
 
 
-def filter_missing_sidecars(source: SourceConfig, paths: list[Path], policy: str):
+def filter_missing_sidecars(
+    source: SourceConfig,
+    paths: list[Path],
+    policy: str,
+    *,
+    progress_mode="off",
+    interval=10.0,
+):
     """Skip whole unpaired input shards before inventory or pilot row counting.
 
     Only absence is recoverable here. Permission errors, non-files and files
@@ -82,27 +108,39 @@ def filter_missing_sidecars(source: SourceConfig, paths: list[Path], policy: str
     if source.format != "masked_text":
         return paths, []
     kept, skipped = [], []
-    for path in paths:
-        sidecar = sidecar_path(source, path)
-        try:
-            info = sidecar.stat()
-        except FileNotFoundError:
-            if policy != "skip":
-                raise
-            record = {
-                "source_name": source.name,
-                "path": str(path),
-                "sidecar_path": str(sidecar),
-                "reason": "missing_sidecar",
-                "error_type": "FileNotFoundError",
-                "error": "Required loss-mask sidecar is missing; entire input shard skipped",
-            }
-            skipped.append(record)
-            logger.error("Skipping input shard %s: missing sidecar %s", path, sidecar)
-            continue
-        if not stat.S_ISREG(info.st_mode):
-            raise ValueError(f"Sidecar is not a regular file: {sidecar}")
-        kept.append(path)
+    with PrepProgress(
+        f"Sidecars {source.name}",
+        mode=progress_mode,
+        interval=interval,
+        total=len(paths),
+        unit="shards",
+        metrics=lambda: {"missing": len(skipped)},
+    ) as progress:
+        for path in paths:
+            sidecar = sidecar_path(source, path)
+            try:
+                info = sidecar.stat()
+            except FileNotFoundError:
+                if policy != "skip":
+                    raise
+                record = {
+                    "source_name": source.name,
+                    "path": str(path),
+                    "sidecar_path": str(sidecar),
+                    "reason": "missing_sidecar",
+                    "error_type": "FileNotFoundError",
+                    "error": "Required loss-mask sidecar is missing; entire input shard skipped",
+                }
+                skipped.append(record)
+                logger.error(
+                    "Skipping input shard %s: missing sidecar %s", path, sidecar
+                )
+                progress.advance()
+                continue
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError(f"Sidecar is not a regular file: {sidecar}")
+            kept.append(path)
+            progress.advance()
     return kept, skipped
 
 
@@ -195,7 +233,11 @@ def _prepare_locked(cfg: PrepConfig, *, resume: bool) -> dict:
         if any(p.is_relative_to(cfg.output) for p in paths):
             raise ValueError("Inputs must be outside the output directory")
         paths, skipped_shards[source.name] = filter_missing_sidecars(
-            source, paths, cfg.sample_error_policy
+            source,
+            paths,
+            cfg.sample_error_policy,
+            progress_mode=cfg.progress,
+            interval=cfg.progress_interval_seconds,
         )
         if source.max_records is not None:
             # A pilot must not hash an entire multi-terabyte corpus to read 32 rows.
@@ -223,14 +265,21 @@ def _prepare_locked(cfg: PrepConfig, *, resume: bool) -> dict:
         inputs.append(
             {
                 "source": source.name,
-                "files": inventory(files),
+                "files": inventory(
+                    files,
+                    progress_mode=cfg.progress,
+                    interval=cfg.progress_interval_seconds,
+                    source=source.name,
+                ),
                 "skipped_shards": skipped_shards[source.name],
             }
         )
     code = {p.name: file_sha256(p) for p in sorted(Path(__file__).parent.glob("*.py"))}
     contract = {
         "format_version": FORMAT_VERSION,
-        "config": cfg.model_dump(mode="json"),
+        "config": cfg.model_dump(
+            mode="json", exclude={"progress", "progress_interval_seconds"}
+        ),
         "tokenizer": tokenizer_info,
         "template_sha256": hashlib.sha256(template.encode()).hexdigest(),
         "versions": {
@@ -406,6 +455,20 @@ def prepare_source(
             for record in skipped_shards:
                 stream.write(json.dumps(record, ensure_ascii=False) + "\n")
         with (
+            PrepProgress(
+                f"Prep {source.name}",
+                mode=cfg.progress,
+                interval=cfg.progress_interval_seconds,
+                unit="samples",
+                metrics=lambda: {
+                    "accepted": stats["accepted_records"],
+                    "rejected": stats["input_records"] - stats["accepted_records"],
+                    "errors": stats["dropped_errors"],
+                    "packs": writer.total_packs,
+                    "packed_tokens": writer.model_tokens,
+                    "missing_sidecars": len(skipped_shards),
+                },
+            ) as progress,
             (stage / "rejected.jsonl").open("w", encoding="utf-8") as rejected,
             closing(
                 builder.documents(
@@ -436,92 +499,92 @@ def prepare_source(
                 )
 
             for doc in documents:
-                stats["input_records"] += 1
-                if isinstance(doc, SampleFailure):
-                    reject_error(doc.record)
-                    continue
-                location = {k: doc.provenance[k] for k in ("path", "row_index")}
                 try:
-                    db.execute("INSERT INTO ids VALUES (?)", (doc.id,))
-                except sqlite3.IntegrityError as exc:
-                    reject_error(
-                        {
-                            "id": doc.id,
-                            "source_name": source.name,
-                            **location,
-                            "reason": "duplicate_id",
-                            "error_type": type(exc).__name__,
-                            "error": str(exc),
-                        }
-                    )
-                    stats["dropped_duplicate_ids"] += 1
-                    continue
-                for key in ("boundary_masked_tokens", "zero_offset_tokens"):
-                    stats[key] += doc.provenance.get(key, 0)
-                if len(doc.input_ids) < 2 or not any(doc.token_mask[1:]):
-                    stats["dropped_no_targets"] += 1
-                    rejected.write(
-                        json.dumps(
-                            {"id": doc.id, **location, "reason": "no_trainable_targets"}
-                        )
-                        + "\n"
-                    )
-                    continue
-                if model_slots(doc, cfg.alignment) > cfg.sequence_length:
-                    if source.oversize == "error":
+                    stats["input_records"] += 1
+                    if isinstance(doc, SampleFailure):
+                        reject_error(doc.record)
+                        continue
+                    location = {k: doc.provenance[k] for k in ("path", "row_index")}
+                    try:
+                        db.execute("INSERT INTO ids VALUES (?)", (doc.id,))
+                    except sqlite3.IntegrityError as exc:
                         reject_error(
                             {
                                 "id": doc.id,
                                 "source_name": source.name,
                                 **location,
-                                "reason": "oversize",
-                                "error_type": "ValueError",
-                                "error": f"{len(doc.input_ids)} tokens exceed capacity {cfg.sequence_length}",
-                                "tokens": len(doc.input_ids),
+                                "reason": "duplicate_id",
+                                "error_type": type(exc).__name__,
+                                "error": str(exc),
                             }
                         )
-                        stats["dropped_oversize"] += 1
+                        stats["dropped_duplicate_ids"] += 1
                         continue
-                    if source.oversize == "drop":
-                        stats["dropped_oversize"] += 1
+                    for key in ("boundary_masked_tokens", "zero_offset_tokens"):
+                        stats[key] += doc.provenance.get(key, 0)
+                    if len(doc.input_ids) < 2 or not any(doc.token_mask[1:]):
+                        stats["dropped_no_targets"] += 1
                         rejected.write(
                             json.dumps(
                                 {
                                     "id": doc.id,
                                     **location,
-                                    "reason": "oversize",
-                                    "tokens": len(doc.input_ids),
+                                    "reason": "no_trainable_targets",
                                 }
                             )
                             + "\n"
                         )
                         continue
-                    docs = split_raw_document(doc, cfg.sequence_length)
-                    stats["split_records"] += 1
-                else:
-                    docs = iter([doc])
-                stats["accepted_records"] += 1
-                for part in docs:
-                    if not any(part.token_mask[1:]):
-                        raise ValueError(
-                            "Raw split unexpectedly produced no supervised targets"
-                        )
-                    if buffer and (
-                        buffered_tokens + len(part.input_ids)
-                        > cfg.packing_buffer_tokens
-                        or len(buffer) >= cfg.packing_buffer_documents
-                    ):
-                        flush()
-                    buffer.append(part)
-                    buffered_tokens += len(part.input_ids)
-                    stats["output_documents"] += 1
-                if stats["input_records"] % 1000 == 0:
-                    logger.info(
-                        "%s: %d records, %d packed rows written",
-                        source.name,
-                        stats["input_records"],
-                        writer.total_packs,
-                    )
+                    if model_slots(doc, cfg.alignment) > cfg.sequence_length:
+                        if source.oversize == "error":
+                            reject_error(
+                                {
+                                    "id": doc.id,
+                                    "source_name": source.name,
+                                    **location,
+                                    "reason": "oversize",
+                                    "error_type": "ValueError",
+                                    "error": f"{len(doc.input_ids)} tokens exceed capacity {cfg.sequence_length}",
+                                    "tokens": len(doc.input_ids),
+                                }
+                            )
+                            stats["dropped_oversize"] += 1
+                            continue
+                        if source.oversize == "drop":
+                            stats["dropped_oversize"] += 1
+                            rejected.write(
+                                json.dumps(
+                                    {
+                                        "id": doc.id,
+                                        **location,
+                                        "reason": "oversize",
+                                        "tokens": len(doc.input_ids),
+                                    }
+                                )
+                                + "\n"
+                            )
+                            continue
+                        docs = split_raw_document(doc, cfg.sequence_length)
+                        stats["split_records"] += 1
+                    else:
+                        docs = iter([doc])
+                    stats["accepted_records"] += 1
+                    for part in docs:
+                        if not any(part.token_mask[1:]):
+                            raise ValueError(
+                                "Raw split unexpectedly produced no supervised targets"
+                            )
+                        if buffer and (
+                            buffered_tokens + len(part.input_ids)
+                            > cfg.packing_buffer_tokens
+                            or len(buffer) >= cfg.packing_buffer_documents
+                        ):
+                            flush()
+                        buffer.append(part)
+                        buffered_tokens += len(part.input_ids)
+                        stats["output_documents"] += 1
+                finally:
+                    progress.advance()
             flush()
             stats.update(writer.close())
         if not stats["output_documents"] and not source.allow_empty:

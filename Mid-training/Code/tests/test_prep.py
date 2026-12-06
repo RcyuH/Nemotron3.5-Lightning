@@ -320,6 +320,11 @@ def test_pipeline_roundtrip_resume_and_corruption(tmp_path, tokenizer, num_worke
     preview = inspect_pack(cfg.output, "masked", max_tokens=100)
     assert preview["preview"][0]["target_preview"]
     assert prepare(cfg, resume=True) == manifest
+    cfg.progress = "off"
+    cfg.progress_interval_seconds = 0.1
+    assert (
+        prepare(cfg, resume=True) == manifest
+    )  # Display settings do not change run identity.
     if num_workers > 1:
         serial = cfg.model_copy(
             update={"output": tmp_path / "serial", "num_workers": 1}
@@ -426,8 +431,10 @@ def test_model_slot_budget_not_unshifted_storage_length(tmp_path):
 
 
 @pytest.mark.parametrize("num_workers", [1, 2])
-def test_skip_bad_samples_and_preserve_good_records(tmp_path, tokenizer, num_workers):
-    cfg = config(tmp_path, num_workers=num_workers)
+def test_skip_bad_samples_and_preserve_good_records(
+    tmp_path, tokenizer, num_workers, capsys
+):
+    cfg = config(tmp_path, num_workers=num_workers, progress="log")
     raw = tmp_path / "raw.jsonl"
     raw.write_bytes(
         b'{"id":"good1","text":"Hello"}\n'
@@ -447,6 +454,11 @@ def test_skip_bad_samples_and_preserve_good_records(tmp_path, tokenizer, num_wor
     assert stats["dropped_duplicate_ids"] == 1
     assert stats["dropped_oversize"] == 1
     assert validate_prepared(cfg.output)["documents"] == 2
+    console = capsys.readouterr()
+    assert console.out == ""
+    assert (
+        "9 samples" in console.err and "accepted=2 rejected=7 errors=7" in console.err
+    )
     rejected = [
         json.loads(line)
         for line in (cfg.output / "raw/rejected.jsonl").read_text().splitlines()
