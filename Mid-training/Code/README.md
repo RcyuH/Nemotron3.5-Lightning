@@ -51,6 +51,12 @@ are Unicode character ranges excluded from loss; all remaining text is trainable
 No auxiliary sidecar is required. See `configs/prep-build-ci.yaml` for an offline
 example and `DATA_PREP.md` for Unicode, validation and EOS semantics.
 
+For `masked_text`, `root_pairs` combines multiple final/auxiliary trees in one
+source, sharing packing buffers and one source weight. See
+[`configs/prep-multi-root.example.yaml`](configs/prep-multi-root.example.yaml)
+and the mapping rules in `DATA_PREP.md`. The existing single `final_root` /
+`auxiliary_root` syntax remains supported; IDs must be unique across the source.
+
 ## Length reports and mechanical splitting
 
 The generated final JSONL can be measured without changing it. For a quick

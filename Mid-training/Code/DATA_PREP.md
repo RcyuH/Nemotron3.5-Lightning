@@ -304,6 +304,43 @@ text SHA-256; **reordered/missing/extra rows are sample errors** handled by
 `sample_error_policy`, never silently joined.
 Pilot `max_records` intentionally checks only the selected prefix.
 
+To combine several final/auxiliary trees into **one source**, replace the two
+scalar roots with `root_pairs` (complete offline example:
+[`configs/prep-multi-root.example.yaml`](configs/prep-multi-root.example.yaml)):
+
+```yaml
+sources:
+  - name: issue_pr
+    format: masked_text
+    paths:
+      - /data/part1/final/issue_pr/**/*.jsonl
+      - /data/part2/final/issue_pr/**/*.jsonl
+    root_pairs:
+      - final_root: /data/part1/final
+        auxiliary_root: /data/part1/auxiliary
+      - final_root: /data/part2/final
+        auxiliary_root: /data/part2/auxiliary
+    oversize: drop
+```
+
+Each input file must belong to exactly one `final_root`; its sidecar uses the
+paired `auxiliary_root/provenance/<relative path>`. Roots must be distinct and
+must not contain one another, including after resolving symlinks. An unmapped
+input or ambiguous configuration is an error even with `sample_error_policy:
+skip`. A missing sidecar follows the existing shard-skip policy; prep never
+searches another pair for a same-named sidecar. Relative paths resolve against
+the YAML directory. Do not combine `root_pairs` with the old scalar root fields;
+the old single-pair syntax remains supported.
+
+All files share one packing buffer, carry state, output source and source weight.
+`max_records` and duplicate-ID checks apply across all pairs: with the default
+skip policy, later records with an already registered ID are dropped (IDs are
+registered before oversize/no-target filtering). Glob matches
+are deduplicated by resolved file path and sorted before processing; pair order
+does not define a data mixture or a sampling ratio. Keep IDs unique when the
+records are distinct. Changing the roots/config or upgrading prep requires a new
+output directory rather than resuming an old fingerprint.
+
 Span offsets are `[start, end)` UTF-8 byte offsets in the decoded `text`, not JSON
 file byte offsets. Spans must completely partition the text and end at Unicode
 character boundaries. Text is tokenized once; character offsets from the fast

@@ -19,6 +19,11 @@ class TokenizerConfig(StrictModel):
     local_files_only: bool = False
 
 
+class MaskedRootPair(StrictModel):
+    final_root: Path
+    auxiliary_root: Path
+
+
 class SourceConfig(StrictModel):
     name: str
     format: Literal["raw_text", "masked_text", "messages", "build_ci_logs"]
@@ -33,6 +38,7 @@ class SourceConfig(StrictModel):
     # For masked_text, sidecars mirror each path relative to final_root.
     final_root: Path | None = None
     auxiliary_root: Path | None = None
+    root_pairs: list[MaskedRootPair] | None = Field(default=None, min_length=1)
     log_loss_policy: Literal["all_text", "explicit_spans", "masked_spans"] | None = None
     masked_spans_field: str = "masked_spans"
     append_eos: bool | None = None  # default true for text, false for messages
@@ -44,10 +50,22 @@ class SourceConfig(StrictModel):
     def check(self):
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", self.name):
             raise ValueError("Source name must be a safe directory name")
-        if self.format == "masked_text" and (
+        if self.root_pairs is not None:
+            if self.format != "masked_text":
+                raise ValueError("root_pairs is only supported for masked_text")
+            if self.final_root is not None or self.auxiliary_root is not None:
+                raise ValueError(
+                    "Use root_pairs OR final_root/auxiliary_root, not both"
+                )
+            # Relative paths resolve against the YAML folder in load_prep_config.
+            if all(pair.final_root.is_absolute() for pair in self.root_pairs):
+                self.check_root_pairs()
+        elif self.format == "masked_text" and (
             self.final_root is None or self.auxiliary_root is None
         ):
-            raise ValueError("masked_text requires final_root and auxiliary_root")
+            raise ValueError(
+                "masked_text requires final_root and auxiliary_root, or root_pairs"
+            )
         if self.format == "build_ci_logs" and self.log_loss_policy is None:
             raise ValueError(
                 "Build/CI logs require an explicit log_loss_policy; no inferred masking"
@@ -57,6 +75,20 @@ class SourceConfig(StrictModel):
                 "split_raw is only valid for raw_text, never trajectories/diffs/log windows"
             )
         return self
+
+    def check_root_pairs(self):
+        roots = []
+        for pair in self.root_pairs or []:
+            root = pair.final_root.expanduser().resolve()
+            if any(
+                root.is_relative_to(other) or other.is_relative_to(root)
+                for other in roots
+            ):
+                raise ValueError(
+                    "root_pairs final_root paths must be distinct and non-overlapping: "
+                    f"{root} overlaps another root (including resolved symlink aliases)"
+                )
+            roots.append(root)
 
 
 class PrepConfig(StrictModel):
@@ -136,4 +168,8 @@ def load_prep_config(path: Path) -> PrepConfig:
         for key in ("final_root", "auxiliary_root"):
             if getattr(source, key) is not None:
                 setattr(source, key, resolve(getattr(source, key)))
+        for pair in source.root_pairs or []:
+            pair.final_root = resolve(pair.final_root)
+            pair.auxiliary_root = resolve(pair.auxiliary_root)
+        source.check_root_pairs()
     return config

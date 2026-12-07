@@ -1,0 +1,32 @@
+# Replace paths for your offline server. All roots feed ONE source and packer.
+output: /data/prepared/issue-pr-combined-v1
+tokenizer:
+  name: /data/tokenizers/lightning35-base
+  local_files_only: true
+sequence_length: 262144
+context_parallel_size: 2
+tensor_parallel_size: 2
+sequence_parallel: true
+num_workers: 8
+sample_error_policy: skip
+progress: auto
+packing_algorithm: first_fit_decreasing
+packing_min_fill_ratio: 0.95
+packing_buffer_tokens: 1048576
+packing_buffer_documents: 64
+packing_carry_tokens: 4194304
+packing_carry_documents: 16384
+packs_per_shard: 16
+row_group_size: 1
+sources:
+  - name: issue_pr
+    format: masked_text
+    paths:
+      - /data/part1/final/issue_pr/**/*.jsonl
+      - /data/part2/final/issue_pr/**/*.jsonl
+    root_pairs:
+      - final_root: /data/part1/final
+        auxiliary_root: /data/part1/auxiliary
+      - final_root: /data/part2/final
+        auxiliary_root: /data/part2/auxiliary
+    oversize: drop

@@ -775,6 +775,84 @@ def test_build_ci_character_masks_roundtrip_and_error_skip(
     assert mapped.input_ids == doc.input_ids and mapped.token_mask == doc.token_mask
 
 
+@pytest.mark.parametrize("num_workers", [1, 2])
+def test_multi_root_masked_source_shares_packs_ids_and_resume(
+    tmp_path, tokenizer, num_workers
+):
+    cfg = config(tmp_path, num_workers=num_workers, packing_buffer_documents=1)
+    text = "Context answer"
+    pairs, paths = [], []
+    for part in ("one", "two"):
+        final, aux = tmp_path / part / "final", tmp_path / part / "aux"
+        pairs.append({"final_root": final, "auxiliary_root": aux})
+        paths.append(str(final / "**/*.jsonl"))
+        rows = [{"id": part, "text": text}, {"id": "duplicate", "text": text}]
+        write_jsonl(final / "issue_pr/nested/a.jsonl", rows)
+        write_jsonl(
+            aux / "provenance/issue_pr/nested/a.jsonl",
+            [
+                {
+                    "id": row["id"],
+                    "text_sha256": hashlib.sha256(text.encode()).hexdigest(),
+                    "loss_spans": [
+                        {"start": 0, "end": 8, "loss": part == "one"},
+                        {"start": 8, "end": len(text), "loss": True},
+                    ],
+                }
+                for row in rows
+            ],
+        )
+    # The second root has an unpaired shard: existing missing-sidecar skip still applies.
+    write_jsonl(
+        tmp_path / "two/final/issue_pr/z.jsonl", [{"id": "unpaired", "text": text}]
+    )
+    cfg.sources = [
+        SourceConfig(
+            name="combined", format="masked_text", paths=paths, root_pairs=pairs
+        )
+    ]
+    manifest = prepare(cfg)
+    assert len(manifest["sources"]) == 1
+    stats = manifest["sources"][0]["stats"]
+    assert stats["packs"] == 1
+    assert stats["input_records"] == 4 and stats["accepted_records"] == 3
+    assert stats["dropped_duplicate_ids"] == 1
+    assert stats["skipped_missing_sidecar_shards"] == 1
+    assert validate_prepared(cfg.output)["documents"] == 3
+    meta = json.loads(
+        next((cfg.output / "combined").glob("*.provenance.jsonl"))
+        .read_text()
+        .splitlines()[0]
+    )
+    documents = {doc["id"]: doc for doc in meta["documents"]}
+    assert (
+        documents["one"]["target_mask_sha256"] != documents["two"]["target_mask_sha256"]
+    )
+    assert (
+        documents["one"]["provenance"]["path"] != documents["two"]["provenance"]["path"]
+    )
+    assert prepare(cfg, resume=True) == manifest
+    # max_records is one source-wide limit, not per root.
+    pilot = cfg.model_copy(deep=True)
+    pilot.output = tmp_path / "pilot"
+    pilot.sources[0].max_records = 1
+    assert prepare(pilot)["sources"][0]["stats"]["input_records"] == 1
+    if num_workers == 2:
+        serial = cfg.model_copy(
+            update={"output": tmp_path / "serial", "num_workers": 1}
+        )
+        assert prepare(serial)["sources"] == manifest["sources"]
+        for path in (cfg.output / "combined").iterdir():
+            if path.name != "receipt.json":
+                assert (
+                    path.read_bytes()
+                    == (serial.output / "combined" / path.name).read_bytes()
+                )
+    cfg.sources[0].root_pairs[1].auxiliary_root = tmp_path / "different-aux"
+    with pytest.raises(ValueError, match="fingerprint"):
+        prepare(cfg, resume=True)
+
+
 def test_log_policy_and_structured_oversize_are_explicit():
     with pytest.raises(ValueError, match="log_loss_policy"):
         SourceConfig(name="logs", format="build_ci_logs", paths=["unused"])

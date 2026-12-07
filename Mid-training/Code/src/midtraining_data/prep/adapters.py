@@ -39,6 +39,24 @@ def records(path: Path, *, skip_errors: bool = False):
 
 
 def sidecar_path(source: SourceConfig, path: Path) -> Path:
+    if source.root_pairs is not None:
+        path = path.resolve()
+        matches = [
+            pair
+            for pair in source.root_pairs
+            if path.is_relative_to(pair.final_root.expanduser().resolve())
+        ]
+        if len(matches) != 1:
+            raise ValueError(
+                f"Source {source.name}: input {path} must match exactly one root_pairs final_root; "
+                f"matched {len(matches)}"
+            )
+        pair = matches[0]
+        return (
+            pair.auxiliary_root.expanduser().resolve()
+            / "provenance"
+            / path.relative_to(pair.final_root.expanduser().resolve())
+        )
     assert source.final_root is not None and source.auxiliary_root is not None
     return source.auxiliary_root / "provenance" / path.relative_to(source.final_root)
 
