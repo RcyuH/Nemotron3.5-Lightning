@@ -564,8 +564,8 @@ The user plans B200 on approximately 10 nodes and will size parallelism themselv
 `configs/train-midtraining.yaml` is a reference pointing to small pilot data, not a
 production corpus or a validated hardware sizing. GPU integration remains to be tested.
 
-The reference training YAML now lists every supported launcher setting (66 top-level
-fields). `python -m midtraining_data.training export-config --config INPUT --output NEW`
-expands defaults into a new YAML. `skip_nonfinite_loss_and_grad: true` enables the
+The reference training YAML is intentionally a minimal override config. `python -m
+midtraining_data.training export-config --config INPUT --output NEW` expands every
+supported launcher setting and its defaults into a separate YAML. `skip_nonfinite_loss_and_grad: true` enables the
 existing Bridge global-batch rejection guard for invalid losses/gradient norms; it
 is false by default. See TRAINING.md for precedence over fatal NaN checks.

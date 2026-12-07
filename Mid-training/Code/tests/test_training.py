@@ -494,7 +494,7 @@ def test_actual_bridge_packed_constructor_and_blend_cpu(tmp_path):
     assert batch["cu_seqlens_q"][0, :3].tolist() == [0, 2, 4]
 
 
-def test_export_config_roundtrip_and_reference_covers_defaults(tmp_path):
+def test_export_config_roundtrip_and_reference_is_minimal(tmp_path):
     import yaml
     from midtraining_data.training.config import export_config
 
@@ -510,7 +510,16 @@ def test_export_config_roundtrip_and_reference_covers_defaults(tmp_path):
     with pytest.raises(FileExistsError):
         export_config(cfg, destination)
     reference = Path(__file__).resolve().parents[1] / "configs/train-midtraining.yaml"
-    assert set(yaml.safe_load(reference.read_text())) == set(TrainConfig.model_fields)
+    reference_keys = set(yaml.safe_load(reference.read_text()))
+    assert reference_keys <= set(TrainConfig.model_fields)
+    assert {
+        "output",
+        "pretrained_checkpoint",
+        "hf_config",
+        "train_iters",
+        "global_batch_size",
+        "sources",
+    } <= reference_keys
 
 
 @pytest.mark.parametrize("skip", [False, True])

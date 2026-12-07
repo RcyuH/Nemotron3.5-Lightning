@@ -74,12 +74,24 @@ def build_recipe(
             mtp_loss_scaling_factor=config.mtp_loss_scaling_factor,
             mtp_detach_heads=config.mtp_detach_heads,
             freeze_base_model_for_mtp=False,
-            moe_token_dispatcher_type=config.moe_token_dispatcher_type,
-            moe_flex_dispatcher_backend=config.moe_flex_dispatcher_backend,
-            moe_shared_expert_overlap=config.moe_shared_expert_overlap,
             moe_router_force_load_balancing=config.moe_router_force_load_balancing,
             use_fused_weighted_squared_relu=config.use_fused_weighted_squared_relu,
         )
+        if config.moe_token_dispatcher_type is not None:
+            assign(
+                model,
+                moe_token_dispatcher_type=config.moe_token_dispatcher_type,
+            )
+        if config.moe_flex_dispatcher_backend is not None:
+            assign(
+                model,
+                moe_flex_dispatcher_backend=config.moe_flex_dispatcher_backend,
+            )
+        if config.moe_shared_expert_overlap is not None:
+            assign(
+                model,
+                moe_shared_expert_overlap=config.moe_shared_expert_overlap,
+            )
     if config.freeze_router and config.mode == "base":
         from .router import freeze_routers
 

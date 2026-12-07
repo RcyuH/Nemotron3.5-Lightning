@@ -98,9 +98,10 @@ class TrainConfig(StrictModel):
         default=None, ge=0, lt=1, allow_inf_nan=False
     )
     cp_comm_type: Literal["p2p", "all_gather", "a2a"] | None = None
-    moe_token_dispatcher_type: Literal["alltoall", "allgather", "flex"] = "alltoall"
-    moe_flex_dispatcher_backend: Literal["deepep", "hybridep", "ncclep"] = "deepep"
-    moe_shared_expert_overlap: bool = False
+    # None keeps the Lightning recipe's provider-specific MoE settings.
+    moe_token_dispatcher_type: Literal["alltoall", "allgather", "flex"] | None = None
+    moe_flex_dispatcher_backend: Literal["deepep", "hybridep", "ncclep"] | None = None
+    moe_shared_expert_overlap: bool | None = None
     moe_grouped_gemm: bool | None = None
     mtp_detach_heads: bool = False
     pin_memory: bool = True
@@ -128,9 +129,9 @@ class TrainConfig(StrictModel):
             raise ValueError("recompute_modules is only used with selective recompute")
         if self.overlap_param_gather and not self.use_distributed_optimizer:
             raise ValueError("overlap_param_gather requires use_distributed_optimizer")
-        if (
-            self.moe_shared_expert_overlap
-            and self.moe_token_dispatcher_type != "alltoall"
+        if self.moe_shared_expert_overlap and self.moe_token_dispatcher_type not in (
+            None,
+            "alltoall",
         ):
             raise ValueError("moe_shared_expert_overlap requires alltoall dispatcher")
         if self.warmup_iters >= self.train_iters:

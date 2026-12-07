@@ -23,12 +23,10 @@ training loop, `nemotron/`, hoặc submodule Megatron-LM.
 
 ## Config đầy đủ để custom
 
-`configs/train-midtraining.yaml` hiện liệt kê **toàn bộ 66 trường top-level** của
-launcher, kể cả defaults, có comment theo nhóm. Các YAML tối giản cũ vẫn đọc được.
-Các trường mới gồm Adam beta/eps, warmup initial LR, distributed optimizer,
-recompute method/number of layers/modules, dropout, attention backend, CP communication,
-MoE dispatcher/backend/grouped GEMM, communication overlap, data loader, checkpoint
-retention/async save, timeout, TensorBoard/W&B và xử lý NaN/Inf.
+`configs/train-midtraining.yaml` là config override tối giản, chỉ expose các nhóm cần
+thiết cho một run: local model/output, budget, optimizer/scheduler, MTP/router,
+parallelism/recompute, safety, checkpoint/eval và data blend. Các field ít dùng vẫn có
+default trong `TrainConfig` và không cần lặp lại trong YAML.
 
 Recipe base được lấy từ `nemotron_3_5_lightning_pretrain_config()` của checkout
 Megatron-Bridge rồi thay bằng provider dựng từ `hf_config` local. Những giá trị có thể
@@ -37,7 +35,7 @@ dispatcher/router, recompute, optimizer, scheduler, checkpoint và logger); các
 định model-specific còn lại của recipe NVIDIA được giữ lại. `assign()` sẽ báo lỗi nếu
 Bridge checkout không có field được yêu cầu, thay vì âm thầm tạo field giả.
 
-Để bung toàn bộ defaults của bất kỳ YAML riêng nào thành một file mới:
+Để bung toàn bộ defaults và mọi field được hỗ trợ thành một file debug riêng:
 
 ```bash
 python -m midtraining_data.training export-config \
