@@ -4392,22 +4392,41 @@ def test_make_value_model_alias_creates_value_head_hook(monkeypatch) -> None:
     assert model_chunks[0].output_layer.in_features == 8
 
 
-def test_freeze_moe_router_freezes_router_and_shared_expert_gates() -> None:
-    router = torch.nn.Linear(2, 2)
-    shared_experts = SimpleNamespace(
-        gate_weight=torch.nn.Parameter(torch.ones(2, 2)),
-        gate_bias=torch.nn.Parameter(torch.ones(2)),
-    )
-    layer = SimpleNamespace(mlp=SimpleNamespace(router=router, shared_experts=shared_experts))
-    model = SimpleNamespace(decoder=SimpleNamespace(layers=[layer]))
+def test_freeze_moe_router_does_not_freeze_shared_expert_gates() -> None:
+    class Router(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.ones(2, 2))
+            self.bias = torch.nn.Parameter(torch.ones(2))
+            self.frozen_expert_bias = False
 
-    result = freeze_moe_router([model])
+    class SharedExperts(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.gate_weight = torch.nn.Parameter(torch.ones(2, 2))
+            self.gate_bias = torch.nn.Parameter(torch.ones(2))
+
+    class MLP(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.router = Router()
+            self.shared_experts = SharedExperts()
+
+    model = torch.nn.Module()
+    model.decoder = torch.nn.Module()
+    model.decoder.layers = torch.nn.ModuleList([torch.nn.Module()])
+    model.decoder.layers[0].mlp = MLP()
+
+    result = freeze_moe_router([model], router_type=Router)
+    router = model.decoder.layers[0].mlp.router
+    shared_experts = model.decoder.layers[0].mlp.shared_experts
 
     assert result == [model]
     assert router.weight.requires_grad is False
     assert router.bias.requires_grad is False
-    assert shared_experts.gate_weight.requires_grad is False
-    assert shared_experts.gate_bias.requires_grad is False
+    assert router.frozen_expert_bias is True
+    assert shared_experts.gate_weight.requires_grad is True
+    assert shared_experts.gate_bias.requires_grad is True
 
 
 @pytest.mark.parametrize("repeated, expected", [(False, 4), (True, 3)])

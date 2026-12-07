@@ -193,7 +193,8 @@ def test_relative_config_and_typo_guard(tmp_path):
     cfg = load_config(path)
     assert cfg.output == tmp_path / "out"
     assert cfg.sources[0].manifest == tmp_path / "data/manifest.json"
-    assert cfg.freeze_router is True
+    assert cfg.freeze_router is False
+    assert cfg.moe_router_force_load_balancing is False
     with pytest.raises(ValueError):
         TrainConfig.model_validate(dict(cfg.model_dump(), frozen_router=True))
     with pytest.raises(ValueError, match="does not support"):
@@ -230,6 +231,44 @@ def test_freeze_router_preserves_backbone_gradient_and_excludes_optimizer():
         assert parameter.grad is None
         assert torch.equal(parameter, initial[name])
     assert torch.equal(model[1].expert_bias, torch.tensor([0.1, -0.1]))
+
+
+def test_freeze_router_does_not_freeze_shared_expert_gate():
+    torch = pytest.importorskip("torch")
+
+    class Router(torch.nn.Linear):
+        def __init__(self):
+            super().__init__(4, 2)
+            self.frozen_expert_bias = False
+
+    class SharedExperts(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.gate_weight = torch.nn.Parameter(torch.ones(2, 2))
+            self.gate_bias = torch.nn.Parameter(torch.ones(2))
+
+    class MLP(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.router = Router()
+            self.shared_experts = SharedExperts()
+
+    class Layer(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.mlp = MLP()
+
+    model = torch.nn.Module()
+    model.decoder = torch.nn.Module()
+    model.decoder.layers = torch.nn.ModuleList([Layer()])
+    freeze_router_modules([model], Router)
+
+    assert all(
+        not parameter.requires_grad
+        for parameter in model.decoder.layers[0].mlp.router.parameters()
+    )
+    assert model.decoder.layers[0].mlp.shared_experts.gate_weight.requires_grad
+    assert model.decoder.layers[0].mlp.shared_experts.gate_bias.requires_grad
 
 
 def test_checked_in_mcore_skips_frozen_expert_bias():

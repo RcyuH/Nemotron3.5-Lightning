@@ -59,7 +59,12 @@ class TrainConfig(StrictModel):
     warmup_iters: int = Field(default=50, ge=0)
     weight_decay: float = Field(default=0.1, ge=0, allow_inf_nan=False)
     clip_grad: float = Field(default=1.0, gt=0, allow_inf_nan=False)
-    freeze_router: bool = True
+    # CPT-style default: let routing and expert-bias adaptation continue.
+    # Set true only for a deliberate frozen-router ablation.
+    freeze_router: bool = False
+    # Keep the routing objective's force-load-balancing switch explicit.
+    # The official Lightning CPT recipe leaves this disabled.
+    moe_router_force_load_balancing: bool = False
     mtp_layers: int = Field(default=2, ge=0, le=2)
     mtp_loss_scaling_factor: float = Field(default=0.1, ge=0, allow_inf_nan=False)
     parallel: Parallelism = Field(default_factory=Parallelism)

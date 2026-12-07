@@ -42,23 +42,41 @@ def test_linear_for_last_layer_gathers_sequence_parallel_output():
     }
 
 
-def test_freeze_moe_router_freezes_router_and_shared_expert_gate():
-    router = SimpleNamespace(weight=torch.nn.Parameter(torch.ones(1)), bias=torch.nn.Parameter(torch.ones(1)))
-    shared = SimpleNamespace(
-        gate_weight=torch.nn.Parameter(torch.ones(1)),
-        gate_bias=torch.nn.Parameter(torch.ones(1)),
-    )
-    model = SimpleNamespace(
-        decoder=SimpleNamespace(layers=[SimpleNamespace(mlp=SimpleNamespace(router=router, shared_experts=shared))])
-    )
+def test_freeze_moe_router_does_not_freeze_shared_expert_gate():
+    class Router(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.ones(1))
+            self.bias = torch.nn.Parameter(torch.ones(1))
+            self.frozen_expert_bias = False
 
-    result = freeze_moe_router(model)
+    class SharedExperts(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.gate_weight = torch.nn.Parameter(torch.ones(1))
+            self.gate_bias = torch.nn.Parameter(torch.ones(1))
+
+    class MLP(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.router = Router()
+            self.shared_experts = SharedExperts()
+
+    model = torch.nn.Module()
+    model.decoder = torch.nn.Module()
+    model.decoder.layers = torch.nn.ModuleList([torch.nn.Module()])
+    model.decoder.layers[0].mlp = MLP()
+
+    result = freeze_moe_router(model, router_type=Router)
+    router = model.decoder.layers[0].mlp.router
+    shared = model.decoder.layers[0].mlp.shared_experts
 
     assert result == [model]
     assert not router.weight.requires_grad
     assert not router.bias.requires_grad
-    assert not shared.gate_weight.requires_grad
-    assert not shared.gate_bias.requires_grad
+    assert router.frozen_expert_bias is True
+    assert shared.gate_weight.requires_grad
+    assert shared.gate_bias.requires_grad
 
 
 def test_make_value_model_replaces_output_layer_on_last_pipeline_stage():

@@ -62,8 +62,17 @@ def make_value_model(hidden_size: int, sequence_parallel: bool) -> ModelHook:
     return create_value_head_hook(hidden_size=hidden_size, sequence_parallel=sequence_parallel)
 
 
-def freeze_moe_router(model: ModelList | MegatronModule) -> ModelList:
-    """Freeze MoE router and shared-expert gate parameters in model chunks.
+def freeze_moe_router(
+    model: ModelList | MegatronModule,
+    *,
+    router_type: type[torch.nn.Module] | None = None,
+) -> ModelList:
+    """Freeze MoE router modules in model chunks.
+
+    Only modules whose type is the MCore ``Router`` are affected. Shared-expert
+    gates are deliberately left trainable. Router ``expert_bias`` is a buffer
+    updated outside the optimizer, so it is marked frozen as well when the
+    current MCore Router exposes that flag.
 
     Args:
         model: Single Megatron module or list of virtual-pipeline model chunks.
@@ -71,33 +80,25 @@ def freeze_moe_router(model: ModelList | MegatronModule) -> ModelList:
     Returns:
         The normalized model chunk list with router parameters frozen in place.
     """
-    model_chunks = ensure_model_list(model)
-    for model_chunk in model_chunks:
-        decoder = getattr(model_chunk, "decoder", None)
-        layers = getattr(decoder, "layers", None)
-        if layers is None:
-            continue
-        for layer in layers:
-            mlp = getattr(layer, "mlp", None)
-            if mlp is None:
-                continue
-            router = getattr(mlp, "router", None)
-            if router is not None:
-                _freeze_parameter_if_present(router, "weight")
-                _freeze_parameter_if_present(router, "bias")
+    if router_type is None:
+        from megatron.core.transformer.moe.router import Router
 
-            shared_experts = getattr(mlp, "shared_experts", None)
-            if shared_experts is not None:
-                _freeze_parameter_if_present(shared_experts, "gate_weight")
-                _freeze_parameter_if_present(shared_experts, "gate_bias")
+        router_type = Router
+
+    model_chunks = ensure_model_list(model)
+    frozen = 0
+    for model_chunk in model_chunks:
+        for module in model_chunk.modules():
+            if not isinstance(module, router_type):
+                continue
+            module.requires_grad_(False)
+            if hasattr(module, "frozen_expert_bias"):
+                module.frozen_expert_bias = True
+            frozen += 1
+
+    logger.info("Frozen %d MoE router modules", frozen)
 
     return model_chunks
-
-
-def _freeze_parameter_if_present(module: object, name: str) -> None:
-    parameter = getattr(module, name, None)
-    if parameter is not None:
-        parameter.requires_grad = False
 
 
 def start_memory_history_recording(profiling: ProfilingConfig | None) -> None:

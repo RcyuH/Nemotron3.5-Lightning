@@ -33,10 +33,15 @@ skip_nonfinite_loss_and_grad: false
 check_for_nan_in_loss: true
 check_for_nan_in_grad: true
 
-# ROUTER / MTP — frozen routers include MTP routers and correction bias.
-# freeze_router=true also disables router balancing/z losses.
+# ROUTER / MTP — CPT-style default keeps router and expert-bias adaptation on.
+# Set freeze_router=true only for a deliberate frozen-router ablation; that
+# branch freezes Router parameters and expert-bias updates, but keeps router
+# auxiliary/z losses and shared-expert gates unchanged.
+# moe_router_force_load_balancing is a separate routing switch and defaults to
+# the official Lightning CPT behavior (false).
 # MTP uses the Base shared/repeated head. mtp_layers=0 disables MTP.
-freeze_router: true
+freeze_router: false
+moe_router_force_load_balancing: false
 mtp_layers: 2
 mtp_loss_scaling_factor: 0.1
 mtp_detach_heads: false

@@ -23,10 +23,20 @@ def build_recipe(
     from megatron.bridge.models import AutoBridge
     from megatron.bridge.models.gpt_provider import GPTModelProvider
     from megatron.bridge.recipes.common import _sft_common
+    from megatron.bridge.recipes.nemotronh.h100.nemotron_3_nano import (
+        nemotron_3_5_lightning_pretrain_config,
+    )
 
     from .provider import MidtrainingDatasetProvider
 
-    cfg = _sft_common()
+    # Start from NVIDIA's model-specific Lightning pretrain recipe.  The
+    # local snapshot below is authoritative for weights/config/tokenizer; all
+    # run-specific values are then applied explicitly from TrainConfig.
+    cfg = (
+        _sft_common()
+        if config.mode == "tiny_smoke"
+        else nemotron_3_5_lightning_pretrain_config()
+    )
     length = catalog["sequence_length"]
     if config.mode == "tiny_smoke":
         model = GPTModelProvider(
@@ -67,24 +77,15 @@ def build_recipe(
             moe_token_dispatcher_type=config.moe_token_dispatcher_type,
             moe_flex_dispatcher_backend=config.moe_flex_dispatcher_backend,
             moe_shared_expert_overlap=config.moe_shared_expert_overlap,
-            moe_router_force_load_balancing=False,
+            moe_router_force_load_balancing=config.moe_router_force_load_balancing,
             use_fused_weighted_squared_relu=config.use_fused_weighted_squared_relu,
         )
     if config.freeze_router and config.mode == "base":
         from .router import freeze_routers
 
-        # Keep the loaded correction bias, but disable all router adaptation.
-        aux = (
-            [0.0] * len(model.moe_aux_loss_coeff)
-            if isinstance(model.moe_aux_loss_coeff, list)
-            else 0.0
-        )
-        assign(
-            model,
-            moe_aux_loss_coeff=aux,
-            moe_z_loss_coeff=None,
-            moe_router_bias_update_rate=0.0,
-        )
+        # Freeze only MCore Router modules (including MoE routers in MTP).
+        # The hook also marks expert_bias frozen, but deliberately leaves
+        # shared-expert gates and auxiliary/z losses untouched.
         model.register_pre_wrap_hook(freeze_routers)
     p = config.parallel
     assign(

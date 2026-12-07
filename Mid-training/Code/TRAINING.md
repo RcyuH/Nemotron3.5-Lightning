@@ -6,9 +6,12 @@ training loop, `nemotron/`, hoặc submodule Megatron-LM.
 
 ## Quyết định hiện tại
 
-- Khởi tạo từ **NVIDIA-Nemotron-3.5-Lightning-30B-A3B-Base-BF16**, revision
-  `434456c9a6753f29d24e23c95d622aaf17111b3b` (cùng tokenizer của data prep).
-- Train backbone + experts + embedding/output + MTP; **freeze toàn bộ router**, kể cả MTP.
+- Khởi tạo từ snapshot local **NVIDIA-Nemotron-3.5-Lightning-30B-A3B-Base-BF16**
+  (cùng tokenizer của data prep); không cần internet, `hf_model`/`hf_revision` không
+  tham gia vào recipe runtime.
+- Mặc định train backbone + experts + embedding/output + MTP và để router thích nghi
+  theo CPT. Có thể đặt `freeze_router: true` cho một ablation đóng băng toàn bộ router,
+  kể cả MTP.
 - BF16; AdamW distributed, beta `(0.9, 0.95)`, eps `1e-8`, clip grad `1.0`.
   LR, warmup, weight decay, batch, số bước và parallelism chỉnh trong YAML.
 - MTP mặc định hai bước dùng shared/repeated head, loss coefficient `0.1`; đặt
@@ -20,12 +23,19 @@ training loop, `nemotron/`, hoặc submodule Megatron-LM.
 
 ## Config đầy đủ để custom
 
-`configs/train-midtraining.yaml` hiện liệt kê **toàn bộ 65 trường top-level** của
+`configs/train-midtraining.yaml` hiện liệt kê **toàn bộ 66 trường top-level** của
 launcher, kể cả defaults, có comment theo nhóm. Các YAML tối giản cũ vẫn đọc được.
 Các trường mới gồm Adam beta/eps, warmup initial LR, distributed optimizer,
 recompute method/number of layers/modules, dropout, attention backend, CP communication,
 MoE dispatcher/backend/grouped GEMM, communication overlap, data loader, checkpoint
 retention/async save, timeout, TensorBoard/W&B và xử lý NaN/Inf.
+
+Recipe base được lấy từ `nemotron_3_5_lightning_pretrain_config()` của checkout
+Megatron-Bridge rồi thay bằng provider dựng từ `hf_config` local. Những giá trị có thể
+ảnh hưởng run được ghi đè có chủ ý từ YAML (sequence length, TP/PP/CP/EP, MTP,
+dispatcher/router, recompute, optimizer, scheduler, checkpoint và logger); các mặc
+định model-specific còn lại của recipe NVIDIA được giữ lại. `assign()` sẽ báo lỗi nếu
+Bridge checkout không có field được yêu cầu, thay vì âm thầm tạo field giả.
 
 Để bung toàn bộ defaults của bất kỳ YAML riêng nào thành một file mới:
 
@@ -80,22 +90,35 @@ Cơ chế hiện tại của Bridge:
 Đây là bỏ **toàn global batch/iteration**, không phải lọc riêng token hoặc sample gây
 NaN. Không có giới hạn số batch bỏ liên tiếp trong custom guard hiện tại. Cờ này không
 xử lý CUDA OOM, lỗi kernel hay lỗi NCCL và không áp dụng thành bộ lọc validation data.
-Khi router frozen như mặc định, correction bias không tự cập nhật ngoài optimizer.
+Khi `freeze_router: true`, correction bias không tự cập nhật ngoài optimizer;
+auxiliary loss và router z-loss vẫn giữ nguyên.
 
 Test CPU đã chạy các function guard thật của checkout Bridge cho loss NaN/Inf/missing,
 grad norm không hợp lệ, NaN/Inf ở nhóm MTP, và đường finite chỉ prepare/step một lần.
 Distributed all-reduce và end-to-end GPU vẫn cần kiểm thử trên môi trường train.
 
-## Router được freeze thế nào?
+## Router được train hoặc freeze thế nào?
 
-`router.py` dùng pre-wrap hook trước DDP/optimizer: tìm theo kiểu `Router` của MCore,
-đặt `requires_grad=False` cho mọi parameter trong router. Optimizer bỏ qua các parameter
+Mặc định recipe kế thừa hành vi CPT của Lightning: `moe_router_force_load_balancing`
+được expose riêng và mặc định `false`, còn router parameters, expert correction bias,
+auxiliary/z loss và bias update rate vẫn giữ theo provider/checkpoint. Đây là lựa chọn
+chính cho mid-training vì representations và phân bố chuyên môn của experts sẽ tiếp tục
+thay đổi.
+
+Đặt `freeze_router: true` chỉ khi muốn chạy ablation ổn định routing. Khi đó
+`router.py` dùng pre-wrap hook trước DDP/optimizer:
+
+Tìm theo kiểu `Router` của MCore, đặt `requires_grad=False` cho mọi parameter trong
+router. Optimizer bỏ qua các parameter
 này nên weight decay cũng không làm chúng thay đổi. Hook bao gồm router trong MTP,
 kể cả trường hợp repeated head dùng chung module.
 
 `expert_bias` là buffer dùng để điều chỉnh chọn expert, có thể cập nhật ngoài gradient.
-Code giữ nguyên giá trị từ checkpoint và đặt `frozen_expert_bias=True`, đồng thời
-`moe_router_bias_update_rate=0`. Load-balancing auxiliary loss và router z-loss được tắt.
+Code giữ nguyên giá trị từ checkpoint và đặt `frozen_expert_bias=True`, nên buffer này
+không bị cập nhật ở bước finalize gradient. Shared-expert gate không bị freeze.
+Load-balancing auxiliary loss và router z-loss vẫn được tính như provider/checkpoint
+đã cấu hình; chúng vẫn có thể truyền gradient về backbone, chỉ không cập nhật router
+parameters vì các parameter đó đã `requires_grad=False`.
 Không dùng `no_grad()` cho forward router: gradient từ LM/MTP vẫn đi xuyên router về
 hidden states của backbone. Routing của một token vẫn có thể thay đổi khi backbone học;
 điều được giữ cố định là tham số và correction bias của router.

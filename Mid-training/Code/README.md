@@ -558,13 +558,13 @@ are active.
 ## Mid-training launcher — 2026-12-05
 
 Training code is now in `src/midtraining_data/training/`. See [TRAINING.md](TRAINING.md)
-for Base initialization, mixed packed datasets, loss masks, frozen MoE routers (including
-MTP and expert-bias updates), checkpoint/resume, and multi-node launch instructions.
+for Base initialization, mixed packed datasets, loss masks, optional frozen MoE routers
+(including MTP and expert-bias updates), checkpoint/resume, and multi-node launch instructions.
 The user plans B200 on approximately 10 nodes and will size parallelism themselves.
 `configs/train-midtraining.yaml` is a reference pointing to small pilot data, not a
 production corpus or a validated hardware sizing. GPU integration remains to be tested.
 
-The reference training YAML now lists every supported launcher setting (65 top-level
+The reference training YAML now lists every supported launcher setting (66 top-level
 fields). `python -m midtraining_data.training export-config --config INPUT --output NEW`
 expands defaults into a new YAML. `skip_nonfinite_loss_and_grad: true` enables the
 existing Bridge global-batch rejection guard for invalid losses/gradient norms; it
