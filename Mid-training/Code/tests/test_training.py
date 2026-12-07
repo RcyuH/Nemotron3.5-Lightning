@@ -97,14 +97,12 @@ def test_checkpoint_contract(tmp_path):
 
 
 def make_catalog_fixture(tmp_path):
-    from midtraining_data.training.config import BASE_MODEL, BASE_REVISION
-
     root = tmp_path / "prepared"
     (root / "tokenizer").mkdir(parents=True)
     (root / "tokenizer/tokenizer.json").write_text("{}")
     tokenizer = dict(
-        name=BASE_MODEL,
-        revision=BASE_REVISION,
+        name="local-checkpoint",
+        revision="local",
         vocab_size=12,
         eos_token_id=11,
         backend_sha256="44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",

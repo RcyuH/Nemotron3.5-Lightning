@@ -9,9 +9,6 @@ from pydantic import Field, model_validator
 
 from ..prep.config import StrictModel
 
-BASE_MODEL = "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-Base-BF16"
-BASE_REVISION = "434456c9a6753f29d24e23c95d622aaf17111b3b"
-
 
 class Source(StrictModel):
     manifest: Path
@@ -49,8 +46,6 @@ class Parallelism(StrictModel):
 class TrainConfig(StrictModel):
     output: Path
     sources: list[Source] = Field(min_length=1)
-    hf_model: str = BASE_MODEL
-    hf_revision: str = BASE_REVISION
     # A local HF snapshot (config + weights) or a native Bridge checkpoint.
     pretrained_checkpoint: Path | None = None
     # Local HF config directory, needed for native Megatron initialization.

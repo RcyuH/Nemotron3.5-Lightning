@@ -19,10 +19,13 @@ from .catalog import (
     validation_inventory,
     validate_cached_plan,
 )
-from .config import BASE_MODEL, BASE_REVISION, load_config, export_config
+from .config import load_config, export_config
 from .recipe import build_recipe, check_initial_checkpoint
 
 logger = logging.getLogger(__name__)
+
+DOWNLOAD_MODEL = "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-Base-BF16"
+DOWNLOAD_REVISION = "434456c9a6753f29d24e23c95d622aaf17111b3b"
 
 
 def contract(config, catalog, world_size):
@@ -151,8 +154,8 @@ def main():
         from huggingface_hub import snapshot_download
 
         snapshot_download(
-            BASE_MODEL,
-            revision=BASE_REVISION,
+            DOWNLOAD_MODEL,
+            revision=DOWNLOAD_REVISION,
             local_dir=args.output,
             allow_patterns=["*.json", "*.safetensors", "*.jinja", "*.model", "*.txt"],
         )

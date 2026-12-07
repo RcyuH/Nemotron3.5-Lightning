@@ -87,12 +87,9 @@ def build_catalog(config: TrainConfig, *, verify: bool = True) -> dict:
         raise ValueError(
             "Need train sources; valid sources and eval_iters>0 must be enabled together"
         )
+    # Model identity is local-only. The local checkpoint and frozen tokenizer
+    # snapshot are authoritative; no Hugging Face name/revision is required.
     length, tokenizer, _ = identity
-    if config.mode == "base" and (
-        tokenizer["name"] != config.hf_model
-        or tokenizer["revision"] != config.hf_revision
-    ):
-        raise ValueError("Prepared tokenizer does not match the selected Base revision")
     snapshot = next(iter(roots)) / "tokenizer"
     hashes = {p.name: file_hash(p) for p in sorted(snapshot.iterdir()) if p.is_file()}
     if "tokenizer.json" not in hashes:
