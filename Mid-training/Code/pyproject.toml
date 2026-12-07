@@ -27,6 +27,7 @@ test = ["pytest>=8.0"]
 [project.scripts]
 midtraining-data = "midtraining_data.cli:app"
 midtraining-prep = "midtraining_data.prep.__main__:main"
+midtraining-budget = "midtraining_data.training.budget:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/midtraining_data"]

@@ -73,7 +73,6 @@ def build_recipe(
             keep_mtp_spec_in_bf16=True,
             mtp_loss_scaling_factor=config.mtp_loss_scaling_factor,
             mtp_detach_heads=config.mtp_detach_heads,
-            freeze_base_model_for_mtp=False,
             moe_router_force_load_balancing=config.moe_router_force_load_balancing,
             use_fused_weighted_squared_relu=config.use_fused_weighted_squared_relu,
         )
@@ -93,12 +92,12 @@ def build_recipe(
                 moe_shared_expert_overlap=config.moe_shared_expert_overlap,
             )
     if config.freeze_router and config.mode == "base":
-        from .router import freeze_routers
+        from megatron.bridge.training.utils.train_utils import freeze_moe_router
 
         # Freeze only MCore Router modules (including MoE routers in MTP).
         # The hook also marks expert_bias frozen, but deliberately leaves
         # shared-expert gates and auxiliary/z losses untouched.
-        model.register_pre_wrap_hook(freeze_routers)
+        model.register_pre_wrap_hook(freeze_moe_router)
     p = config.parallel
     assign(
         model,
@@ -171,16 +170,14 @@ def build_recipe(
         cfg.ddp,
         use_distributed_optimizer=config.use_distributed_optimizer,
         average_in_collective=False,
-        check_for_nan_in_grad=config.check_for_nan_in_grad
-        and not config.skip_nonfinite_loss_and_grad,
+        check_for_nan_in_grad=config.check_for_nan_in_grad,
         grad_reduce_in_fp32=config.grad_reduce_in_fp32,
         overlap_grad_reduce=config.overlap_grad_reduce,
         overlap_param_gather=config.overlap_param_gather,
     )
     assign(
         cfg.rerun_state_machine,
-        check_for_nan_in_loss=config.check_for_nan_in_loss
-        and not config.skip_nonfinite_loss_and_grad,
+        check_for_nan_in_loss=config.check_for_nan_in_loss,
     )
     assign(cfg.dist, distributed_timeout_minutes=config.distributed_timeout_minutes)
     cfg.dataset = MidtrainingDatasetProvider(

@@ -7,7 +7,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from midtraining_data.training.__main__ import run_guard
+from midtraining_data.training.__main__ import launch_catalog, run_guard
+from midtraining_data.training.accounting import SourceAccounting
 from midtraining_data.training.catalog import build_catalog, check_world
 from midtraining_data.training.config import (
     TrainConfig,
@@ -16,7 +17,6 @@ from midtraining_data.training.config import (
     load_config,
 )
 from midtraining_data.training.recipe import assign, check_initial_checkpoint
-from midtraining_data.training.router import freeze_router_modules
 from midtraining_data.training.sampling import BlendIndex, MixedPackedDataset
 
 
@@ -45,6 +45,41 @@ def test_token_weighted_blend_and_resume():
     assert [sharded[i] for i in sorted(sharded)] == draws[1236:1252]
     assert BlendIndex(data, 43).locate(500) != index.locate(500)
     assert BlendIndex(data, 42, "valid").locate(500) != index.locate(500)
+
+
+def test_source_accounting_is_deterministic_and_restores(tmp_path):
+    data = [
+        dict(name="issue_pr", weight=2, packs=5, model_tokens=500),
+        dict(name="repository", weight=1, packs=10, model_tokens=1000),
+    ]
+    first = SourceAccounting(data, seed=7, output=tmp_path, log_interval=2)
+    first.restore(37)
+    report = first.snapshot(step=3, skipped_train_samples=4, event="checkpoint")
+    first.write(report, append_history=True)
+
+    resumed = SourceAccounting(data, seed=7, output=tmp_path, log_interval=2)
+    resumed.restore(37)
+    assert resumed.counts == first.counts
+    assert resumed.accounted_samples == 37
+    assert sum(resumed.counts) == 37
+    assert report["sources"][0]["estimated_epochs"] == pytest.approx(
+        resumed.counts[0] / 5
+    )
+
+    # A sidecar from a later async finalization must not be used for an older
+    # checkpoint; the deterministic cursor rebuilds the older prefix.
+    first.advance_to(53)
+    first.write(
+        first.snapshot(step=4, skipped_train_samples=4, event="checkpoint"),
+        append_history=False,
+    )
+    older = SourceAccounting(data, seed=7, output=tmp_path, log_interval=2)
+    older.restore(37)
+    expected = SourceAccounting(
+        data, seed=7, output=tmp_path / "missing", log_interval=2
+    )
+    expected.restore(37)
+    assert older.counts == expected.counts
 
 
 def test_blend_preserves_samples_and_checks_rows():
@@ -149,6 +184,53 @@ def test_catalog_guards(tmp_path):
         build_catalog(cfg, verify=False)
 
 
+@pytest.mark.parametrize("rank", ["0", "1", "31"])
+@pytest.mark.parametrize("use_report", [False, True])
+def test_run_never_scans_corpus_before_bridge(tmp_path, monkeypatch, rank, use_report):
+    from midtraining_data.training import catalog as catalog_module
+
+    cfg, _, _ = make_catalog_fixture(tmp_path)
+    expected = build_catalog(cfg, verify=False)
+    report = tmp_path / "plan.json"
+    report.write_text(
+        json.dumps(
+            dict(
+                config=cfg.model_dump(mode="json"),
+                catalog=expected,
+                world_size=32,
+                full_data_validation=True,
+                validation_inventory={},
+            )
+        )
+    )
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Training startup must not scan the corpus")
+
+    monkeypatch.setenv("RANK", rank)
+    monkeypatch.setattr(catalog_module, "validate_prepared", forbidden)
+    monkeypatch.setattr(catalog_module, "validation_inventory", forbidden)
+    args = SimpleNamespace(command="run", validated_plan=report if use_report else None)
+    assert launch_catalog(cfg, args, 32) == expected
+    if use_report:
+        cfg.seed += 1
+        with pytest.raises(ValueError, match="stale"):
+            launch_catalog(cfg, args, 32)
+
+
+def test_plan_keeps_full_validation(tmp_path, monkeypatch):
+    from midtraining_data.training import catalog as catalog_module
+
+    cfg, _, _ = make_catalog_fixture(tmp_path)
+    visited = []
+    monkeypatch.setattr(catalog_module, "validate_prepared", visited.append)
+    launch_catalog(cfg, SimpleNamespace(command="plan", metadata_only=False), 1)
+    assert visited == [cfg.sources[0].manifest.parent]
+    visited.clear()
+    launch_catalog(cfg, SimpleNamespace(command="plan", metadata_only=True), 1)
+    assert visited == []
+
+
 def test_alignment_world_and_eval_guards(tmp_path):
     cfg, _, _ = make_catalog_fixture(tmp_path)
     cfg.parallel = Parallelism(tensor=2, context=2, expert=4, sequence=True)
@@ -201,7 +283,44 @@ def test_relative_config_and_typo_guard(tmp_path):
         assign(SimpleNamespace(existing=1), typo=2)
 
 
-def test_freeze_router_preserves_backbone_gradient_and_excludes_optimizer():
+@pytest.fixture
+def freeze_router_modules():
+    """Run the checkout Bridge hook itself without loading the CUDA stack."""
+    import __future__
+    import logging
+
+    torch = pytest.importorskip("torch")
+    path = (
+        Path(__file__).resolve().parents[3]
+        / "Megatron-Bridge/src/megatron/bridge/training/utils/train_utils.py"
+    )
+    node = next(
+        n
+        for n in ast.parse(path.read_text()).body
+        if isinstance(n, ast.FunctionDef) and n.name == "freeze_moe_router"
+    )
+    scope = dict(
+        torch=torch,
+        logger=logging.getLogger(__name__),
+        ensure_model_list=lambda model: model if isinstance(model, list) else [model],
+    )
+    exec(
+        compile(
+            ast.Module(body=[node], type_ignores=[]),
+            str(path),
+            "exec",
+            flags=__future__.annotations.compiler_flag,
+        ),
+        scope,
+    )
+    return lambda models, router_type: scope["freeze_moe_router"](
+        models, router_type=router_type
+    )
+
+
+def test_freeze_router_preserves_backbone_gradient_and_excludes_optimizer(
+    freeze_router_modules,
+):
     torch = pytest.importorskip("torch")
 
     class Router(torch.nn.Linear):
@@ -233,7 +352,7 @@ def test_freeze_router_preserves_backbone_gradient_and_excludes_optimizer():
     assert torch.equal(model[1].expert_bias, torch.tensor([0.1, -0.1]))
 
 
-def test_freeze_router_does_not_freeze_shared_expert_gate():
+def test_freeze_router_does_not_freeze_shared_expert_gate(freeze_router_modules):
     torch = pytest.importorskip("torch")
 
     class Router(torch.nn.Linear):
@@ -573,8 +692,11 @@ def test_recipe_nonfinite_flag_wiring(tmp_path, skip):
         scope,
     )
     assert cfg.train.skip_nonfinite_loss_and_grad == skip
-    assert cfg.ddp.check_for_nan_in_grad is (not skip)
-    assert cfg.rerun_state_machine.check_for_nan_in_loss is (not skip)
+    # ConfigContainer.finalize owns precedence of nonfatal skip over fatal checks.
+    assert cfg.ddp.check_for_nan_in_grad is cfg_input.check_for_nan_in_grad
+    assert (
+        cfg.rerun_state_machine.check_for_nan_in_loss is cfg_input.check_for_nan_in_loss
+    )
     assert cfg.optimizer.adam_beta2 == cfg_input.adam_beta2
     assert cfg.scheduler.lr_warmup_init == cfg_input.lr_warmup_init
     assert cfg.ddp.use_distributed_optimizer == cfg_input.use_distributed_optimizer

@@ -28,6 +28,22 @@ DOWNLOAD_MODEL = "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-Base-BF16"
 DOWNLOAD_REVISION = "434456c9a6753f29d24e23c95d622aaf17111b3b"
 
 
+def launch_catalog(config, args, world):
+    """Full corpus checks belong to the standalone CPU plan, never torchrun.
+
+    All ranks take the same lightweight metadata path during training. Bridge
+    owns distributed initialization, tokenizer construction and dataset setup.
+    """
+    catalog = build_catalog(
+        config, verify=args.command == "plan" and not args.metadata_only
+    )
+    if args.command == "run" and args.validated_plan is not None:
+        validate_cached_plan(
+            args.validated_plan, config, catalog, world, verify_inventory=False
+        )
+    return catalog
+
+
 def contract(config, catalog, world_size):
     versions = {}
     for name in (
@@ -133,7 +149,7 @@ def main():
             cmd.add_argument(
                 "--validated-plan",
                 type=Path,
-                help="Reuse full plan validation on immutable data; avoids scanning token contents at GPU startup",
+                help="Check a previous full plan against config/catalog; training never scans corpus contents or file inventory",
             )
             cmd.add_argument(
                 "--stop-after",
@@ -173,12 +189,7 @@ def main():
         else int(os.environ.get("WORLD_SIZE", "1"))
     )
     dp = check_world(config, world)
-    catalog = build_catalog(
-        config,
-        verify=not args.metadata_only
-        if args.command == "plan"
-        else rank == 0 and args.validated_plan is None,
-    )
+    catalog = launch_catalog(config, args, world)
     if args.command == "plan":
         result = {
             "config": config.model_dump(mode="json"),
@@ -199,8 +210,6 @@ def main():
         return
     if args.stop_after is not None and not 0 < args.stop_after <= config.train_iters:
         parser.error("--stop-after must lie in [1, train_iters]")
-    if rank == 0 and args.validated_plan is not None:
-        validate_cached_plan(args.validated_plan, config, catalog, world)
     check_initial_checkpoint(config, resume=args.resume)
     import torch
 
@@ -208,20 +217,20 @@ def main():
         raise RuntimeError(
             "Training requires NVIDIA CUDA GPUs; use 'plan' for CPU validation"
         )
-    # Check tokenizer at runtime without trusting mutable remote assets.
-    from transformers import AutoTokenizer
-
-    tokenizer = AutoTokenizer.from_pretrained(
-        catalog["tokenizer_path"], local_files_only=True
-    )
-    if (
-        len(tokenizer) != catalog["tokenizer"]["vocab_size"]
-        or tokenizer.eos_token_id != catalog["tokenizer"]["eos_token_id"]
-    ):
-        raise ValueError("Runtime tokenizer vocabulary or EOS differs from packed data")
+    # Bridge constructs the frozen local tokenizer during setup. The catalog
+    # has already checked the snapshot's fingerprint; do not instantiate it twice.
     cfg = build_recipe(config, catalog, resume=args.resume, stop_after=args.stop_after)
     from megatron.bridge.training.gpt_step import forward_step
     from megatron.bridge.training.pretrain import pretrain
+    from .accounting import SourceAccountingCallback
+
+    accounting_interval = config.source_accounting_log_interval or config.save_interval
+    accounting_callback = SourceAccountingCallback(
+        [s for s in catalog["sources"] if s["split"] == "train"],
+        seed=config.seed,
+        output=config.output,
+        log_interval=accounting_interval,
+    )
 
     guard = (
         run_guard(config.output, contract(config, catalog, world), resume=args.resume)
@@ -229,7 +238,11 @@ def main():
         else contextlib.nullcontext()
     )
     with guard:
-        pretrain(cfg, forward_step_func=forward_step)
+        pretrain(
+            cfg,
+            forward_step_func=forward_step,
+            callbacks=[accounting_callback],
+        )
 
 
 if __name__ == "__main__":

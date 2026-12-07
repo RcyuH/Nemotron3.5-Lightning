@@ -74,6 +74,9 @@ class TrainConfig(StrictModel):
     eval_interval: int = Field(default=100, ge=1)
     eval_iters: int = Field(default=0, ge=0)
     log_interval: int = Field(default=1, ge=1)
+    # Persist source exposure snapshots alongside checkpoints.  ``None`` uses
+    # save_interval, which keeps the sidecar cheap on long production runs.
+    source_accounting_log_interval: int | None = Field(default=None, ge=1)
     recompute: Literal["none", "full", "selective"] = "full"
     recompute_method: Literal["uniform", "block"] = "uniform"
     recompute_num_layers: int = Field(default=1, ge=1)

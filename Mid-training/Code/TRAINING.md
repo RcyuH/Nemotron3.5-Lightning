@@ -4,6 +4,26 @@ Code custom ở `src/midtraining_data/training/`; dùng training loop, distribut
 masked next-token loss và checkpoint của Megatron-Bridge trong workspace. Không sửa
 training loop, `nemotron/`, hoặc submodule Megatron-LM.
 
+## Ranh giới với Megatron-Bridge
+
+Training phải dùng vòng đời `pretrain()` của checkout Bridge: setup distributed/NCCL,
+tokenizer, model, optimizer, scheduler, dataloader, forward/backward, checkpoint và
+resume. Không thêm một vòng lặp training hoặc khởi tạo process group riêng ở launcher.
+Recipe bắt đầu từ `nemotron_3_5_lightning_pretrain_config()`; kiến trúc local được
+đọc qua AutoBridge. YAML vẫn là các override tường minh cho run, không phải mọi giá
+trị đều giống nguyên recipe NVIDIA.
+
+Phần riêng của mid-training chỉ gồm cấu hình run, catalog/contract dữ liệu,
+`MidtrainingDatasetProvider` và weighted blend, cùng callback thống kê source.
+Parquet reader/collator, label shift và loss dùng implementation của Bridge.
+Freeze router dùng trực tiếp `training.utils.train_utils.freeze_moe_router` trong
+checkout Bridge; nonfinite update dùng guard và config finalization của Bridge.
+
+`run` luôn chỉ đọc metadata/tokenizer assets để kiểm tra contract; không quét
+Parquet, provenance, checksum toàn corpus hoặc recursive file inventory. Validation
+đầy đủ chạy riêng qua `plan` hoặc data-prep validation trước khi khởi chạy GPU job.
+Điều này tránh rank 0 còn quét dữ liệu trong khi các rank khác đã chờ ở NCCL.
+
 ## Quyết định hiện tại
 
 - Khởi tạo từ snapshot local **NVIDIA-Nemotron-3.5-Lightning-30B-A3B-Base-BF16**
@@ -69,8 +89,8 @@ check_for_nan_in_grad: true
 ```
 
 Hai cờ `check_*` là mong muốn cho chế độ dừng khi gặp NaN. Khi `skip_nonfinite...=true`,
-recipe ép cả hai về `false` trong Bridge config thực tế để fatal check không dừng job
-trước khi đến bước loại batch. Bridge cũng có cùng logic trong config finalization.
+Bridge `ConfigContainer.finalize()` ép cả hai về `false` để fatal check không dừng job
+trước khi đến bước loại batch; launcher không lặp lại logic này.
 Cờ skip mặc định **false**, giữ hành vi của launcher trước thay đổi này; bật bằng `true`
 trong YAML nếu muốn dùng cơ chế bạn đã custom.
 
@@ -104,7 +124,7 @@ chính cho mid-training vì representations và phân bố chuyên môn của ex
 thay đổi.
 
 Đặt `freeze_router: true` chỉ khi muốn chạy ablation ổn định routing. Khi đó
-`router.py` dùng pre-wrap hook trước DDP/optimizer:
+recipe đăng ký hook `freeze_moe_router` của checkout Bridge trước DDP/optimizer:
 
 Tìm theo kiểu `Router` của MCore, đặt `requires_grad=False` cho mọi parameter trong
 router. Optimizer bỏ qua các parameter
@@ -120,6 +140,76 @@ parameters vì các parameter đó đã `requires_grad=False`.
 Không dùng `no_grad()` cho forward router: gradient từ LM/MTP vẫn đi xuyên router về
 hidden states của backbone. Routing của một token vẫn có thể thay đổi khi backbone học;
 điều được giữ cố định là tham số và correction bias của router.
+
+## Tính iteration và epoch từ manifest sau packing
+
+Chạy trên CPU, không cần weights, tokenizer hay GPU. Lệnh dùng cùng xác suất
+lấy mẫu với `BlendIndex` của training. Packing hiện xuất `manifest.json`; công cụ
+cũng nhận `.jsonl` (mỗi dòng là một source summary, hoặc một manifest hoàn chỉnh).
+Chỉ các dòng `split: train` được tính; valid/test bị bỏ qua.
+
+Ví dụ từ thư mục `Mid-training/Code`, budget 31.5B input tokens và global batch 64:
+
+```bash
+python -m midtraining_data.training.budget \
+  --manifest ../../path/to/prepared/manifest.json \
+  --batch-size 64 \
+  --weight issue_pr=20 \
+  --weight repository=10 \
+  --weight diff_multi_file=0.75 \
+  --weight diff_evolution=0.75 \
+  --target-tokens 31.5B \
+  --report budget.json
+```
+
+Sau khi cài package, có thể dùng entry point `midtraining-budget` với cùng tham số.
+Copy `train_iters` từ kết quả sang YAML train. `--batch-size` là global batch trên
+toàn DP group, không nhân thêm số GPU. Weight ở đây phải khớp weight trong YAML
+training: nếu không truyền `--weight`, công cụ lấy weight trong manifest (mặc định 1
+khi manifest không ghi). `--weight` không loại bỏ các source còn lại; dùng
+`--source NAME` lặp lại để chọn một subset. Có thể lặp `--manifest` cho nhiều file;
+các source train được chọn phải có tên duy nhất và cùng sequence length nếu được ghi.
+
+Chọn đúng một mục tiêu:
+
+- `--target-tokens 31.5B`: số iteration nhỏ nhất đạt budget **theo kỳ vọng**, làm tròn
+  lên. Mặc định tính input token không gồm padding. Thêm `--token-basis supervised`
+  nếu budget chỉ tính token có loss; khi đó mọi source cần `supervised_tokens`.
+- `--max-epochs 1`: số iteration lớn nhất để **mọi source** có epoch tương đương
+  kỳ vọng không vượt 1, làm tròn xuống. Nếu một batch đã vượt cap thì báo lỗi.
+- `--train-iters 3000`: tính exposure/epoch cho số bước bạn đã chọn.
+
+`--data-parallel-size N` tùy chọn kiểm tra global batch chia hết cho DP và báo số
+gradient accumulation steps (microbatch cố định bằng 1 pack).
+
+Schema JSONL hỗ trợ, một dòng cho mỗi source (stats là tổng source, không phải tổng
+cộng dồn lặp lại hay thống kê từng shard):
+
+```json
+{"name":"issue_pr","split":"train","weight":20,"sequence_length":8192,"stats":{"packs":1000,"model_tokens":8000000,"supervised_tokens":6000000}}
+```
+
+Cũng nhận `source` thay cho `name`, hoặc đặt các trường stats trực tiếp ở cấp dòng.
+Không suy đoán token count từ tên file, số word hay số sample. JSONL khác schema sẽ
+cần chuyển đổi sang schema trên. Không đọc parquet hay thay đổi dữ liệu training.
+
+Kết quả gồm input/supervised tokens, xác suất chọn pack, epoch tương đương, tỷ lệ
+pack duy nhất kỳ vọng được đọc và số lần lấy pack lặp lại của mỗi source. Đặt
+`mu_i = model_tokens_i / packs_i`, `p_i = (weight_i / mu_i) / sum(weight_j / mu_j)`:
+
+```text
+input_tokens_per_iteration = global_batch_size * sum(p_i * mu_i)
+train_iters = ceil(target_input_tokens / input_tokens_per_iteration)
+equivalent_epochs_i = train_iters * global_batch_size * p_i / packs_i
+expected_pack_coverage_i = 1 - (1 - p_i / packs_i) ** (train_iters * global_batch_size)
+```
+
+Đây là sizing theo budget, không dự đoán số bước tối ưu về chất lượng model.
+Sampler có hoàn lại: một epoch tương đương thường chỉ đọc khoảng 63% pack duy nhất
+khi số pack lớn. Token lặp lại vẫn tính vào budget. Các số liệu là kỳ vọng;
+seed và chiều dài từng pack tạo sai khác trong run thực tế. Iteration bị bỏ update
+do NaN vẫn tiêu thụ batch, nên successful optimizer steps có thể ít hơn `train_iters`.
+MTP targets không được cộng thêm vào thống kê supervised tokens này.
 
 ## Đầu vào và loss
 
@@ -161,6 +251,33 @@ Resume giữ cùng topology, seed, blend, data fingerprint, tokenizer, training 
 versions, optimizer và toàn bộ schedule. Native optimizer/RNG/scheduler state được load.
 `training-contract.json` kiểm tra các điều kiện này và lock chống hai job ghi cùng run.
 Không hỗ trợ elastic resize hoặc đổi lịch LR giữa chừng trong phiên bản này.
+
+### Theo dõi source và resume không trùng
+
+Launcher luôn gắn `SourceAccountingCallback` vào Bridge. Callback dùng đúng
+`consumed_train_samples` trong `TrainState` và cùng hash sampler với dataset để ghi:
+
+- `output/source-progress.json`: snapshot mới nhất;
+- `output/source-progress.jsonl`: lịch sử tại `source_accounting_log_interval`, mỗi
+  checkpoint và lúc train kết thúc.
+
+Mỗi snapshot có `samples_seen` chính xác theo từng source, `estimated_tokens_seen`,
+`estimated_epochs = tokens_seen / unique_tokens`, tổng token, source token share và
+`skipped_train_samples`. Token là ước lượng theo `model_tokens / packs` của manifest;
+đếm sample/source thì deterministic và không bị ảnh hưởng bởi DataLoader workers.
+Vì sampler có hoàn lại, `samples_seen` là số lần chọn pack, không phải số pack duy nhất.
+
+Resume bình thường **không đọc lại từ đầu**: checkpoint khôi phục
+`consumed_train_samples`, hash sampler tiếp tục từ global sample index kế tiếp, còn
+sidecar khôi phục các bộ đếm source. Nếu job chết sau khi đã đọc dữ liệu nhưng trước
+checkpoint bền vững gần nhất, Bridge bắt buộc quay lại checkpoint đó; phần batch sau
+checkpoint có thể được replay (và được tính lại trong accounting). Muốn giảm phần
+replay, giảm `save_interval`/bật checkpoint phù hợp; không thể đảm bảo zero replay chỉ
+bằng log sau khi sự cố đã xảy ra.
+
+Đặt `source_accounting_log_interval: null` để dùng `save_interval`, hoặc đặt số bước
+riêng trong YAML. Sidecar chỉ là báo cáo; nguồn sự thật để resume vẫn là checkpoint
+Bridge + `consumed_train_samples` và `training-contract.json`.
 
 Chỉ source có split `valid` được dùng cho validation; phải bật `eval_iters>0` tương ứng.
 Không dùng train làm validation và không tiêu thụ split `test`. Nguồn rỗng bị từ chối.
@@ -221,11 +338,17 @@ Full plan kiểm tra checksum shards/sidecars, masks, boundaries, số liệu, t
 alignment trên CPU. `--metadata-only` chỉ xem nhanh và không thay full validation.
 Plan không instantiate GPU model và không chứng minh cấu hình vừa VRAM.
 
-Khi dùng `--validated-plan`, run kiểm tra lại catalog/config và inventory size/mtime
-của dữ liệu bất biến để tránh quét hàng tỷ tokens lúc GPU đang chờ. Tạo report trên
-shared filesystem sau khi chuyển dữ liệu lên cluster. Có thay đổi file thì chạy lại
-full plan. Cache này không phát hiện việc cố tình sửa nội dung rồi giữ nguyên size/mtime.
-Không cung cấp report thì rank 0 tự full validation khi startup; có thể rất lâu.
+Khi dùng `--validated-plan`, mọi rank chỉ đối chiếu catalog/config/world size và xác
+nhận report được tạo bởi full plan. Không quét lại inventory size/mtime lúc train.
+Tạo report trên shared filesystem sau khi chuyển dữ liệu lên cluster; giữ dataset
+bất biến. Có thay đổi file thì chạy lại full plan. Metadata check không phát hiện
+shard bị thay đổi nếu manifest/tokenizer assets vẫn giữ nguyên.
+Không cung cấp report thì `run` vẫn chỉ kiểm tra metadata. Việc chạy full validation
+trước train là bước riêng; không tự động thực hiện trên rank 0 khi startup nữa.
+
+Thay đổi launcher này làm code hash trong run contract khác phiên bản trước. Không
+thay code giữa một run đã có checkpoint rồi ép bỏ contract để resume; dùng đúng
+phiên bản cũ cho run đó hoặc thực hiện migration có kiểm chứng riêng.
 
 ## Launch trên nhiều nodes
 
@@ -234,6 +357,8 @@ cấp, không có sizing bắt buộc trong code:
 
 ```bash
 export TRAIN_CONFIG="$PWD/configs/train-midtraining.yaml"
+# Checkout Bridge custom của project; nếu mount ở vị trí khác, sửa path này.
+export MEGATRON_BRIDGE_DIR="$(cd ../.. && pwd)/Megatron-Bridge"
 export NNODES=10
 export GPUS_PER_NODE=8              # ví dụ, sửa theo node thật
 export NODE_RANK=0                  # khác nhau: 0 .. NNODES-1
@@ -242,6 +367,12 @@ export MASTER_PORT=29500
 export TRAIN_PYTHON=python          # Python của môi trường Bridge CUDA
 bash scripts/train.sh --validated-plan ../Data/reports/training-plan.json
 ```
+
+`scripts/train.sh` đặt `${MEGATRON_BRIDGE_DIR}/src` và checkout MCore đi kèm lên đầu
+`PYTHONPATH`, rồi kiểm tra `megatron.bridge.__file__` trước khi gọi `torchrun`. Nếu
+cluster mount code ở path khác, bắt buộc đặt `MEGATRON_BRIDGE_DIR` cho **mọi node**;
+launcher sẽ dừng sớm thay vì vô tình dùng `/opt/Megatron-Bridge` trong image. Log đầu
+run in ra path và commit Bridge thực sự được import.
 
 Resume giữ YAML và output cũ:
 

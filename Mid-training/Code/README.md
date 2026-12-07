@@ -563,12 +563,37 @@ are active.
 
 ## Mid-training launcher — 2026-12-05
 
+Use `python -m midtraining_data.training.budget --manifest PATH --batch-size 64
+--target-tokens 31.5B` to size iterations from packed source statistics. Supports
+JSON and JSONL source summaries, training-weight overrides, an expected epoch cap
+(`--max-epochs`), and per-source exposure/coverage reports. See
+[TRAINING.md](TRAINING.md#tính-iteration-và-epoch-từ-manifest-sau-packing) for the
+input schema and commands. This CPU-only planner uses the training sampler's
+input-token weighting and does not require model weights or tokenizer files.
+
 Training code is now in `src/midtraining_data/training/`. See [TRAINING.md](TRAINING.md)
 for Base initialization, mixed packed datasets, loss masks, optional frozen MoE routers
 (including MTP and expert-bias updates), checkpoint/resume, and multi-node launch instructions.
 The user plans B200 on approximately 10 nodes and will size parallelism themselves.
 `configs/train-midtraining.yaml` is a reference pointing to small pilot data, not a
 production corpus or a validated hardware sizing. GPU integration remains to be tested.
+
+Training also writes `output/source-progress.json` and the append-only
+`output/source-progress.jsonl`. These files show per-source samples, estimated tokens
+and equivalent epochs. They are rebuilt from the deterministic global sample cursor on
+resume; a crash can replay only the work after the latest durable checkpoint. See
+[TRAINING.md](TRAINING.md#theo-dõi-source-và-resume-không-trùng) for the exact semantics.
+
+The launcher explicitly prefers the adjacent custom `Megatron-Bridge` checkout and
+fails if Python resolves another copy. Set `MEGATRON_BRIDGE_DIR` to the shared path on
+the cluster before running `scripts/train.sh`.
+
+Training startup uses metadata checks only, on every rank. Full corpus validation
+belongs to the standalone `plan` / prep validation step; `run` never scans all
+shards or recursively checks file inventory before NCCL. Bridge owns distributed
+setup, tokenizer creation, training, loss, optimizer and checkpoint/resume. Router
+freezing now uses the existing Bridge hook directly. Nonfinite-check precedence
+is handled by Bridge config finalization. See TRAINING.md for the integration boundary.
 
 The reference training YAML is intentionally a minimal override config. `python -m
 midtraining_data.training export-config --config INPUT --output NEW` expands every

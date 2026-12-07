@@ -161,15 +161,28 @@ def validation_inventory(config: TrainConfig) -> dict:
 
 
 def validate_cached_plan(
-    path: Path, config: TrainConfig, catalog: dict, world_size: int
+    path: Path,
+    config: TrainConfig,
+    catalog: dict,
+    world_size: int,
+    *,
+    verify_inventory: bool = True,
 ):
+    """Check a full plan; filesystem inventory checks are offline-only at launch.
+
+    Training passes verify_inventory=False to avoid recursively stat-ing a shared
+    corpus before distributed initialization. Keep prepared files immutable.
+    """
     report = read_json(path)
     if (
         report.get("config") != config.model_dump(mode="json")
         or report.get("catalog") != catalog
         or report.get("world_size") != world_size
         or report.get("full_data_validation") is not True
-        or report.get("validation_inventory") != validation_inventory(config)
+        or (
+            verify_inventory
+            and report.get("validation_inventory") != validation_inventory(config)
+        )
     ):
         raise ValueError(
             "Validation report is stale or does not match; rerun full 'plan --report'"

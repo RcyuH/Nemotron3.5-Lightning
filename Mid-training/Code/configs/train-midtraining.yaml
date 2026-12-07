@@ -58,6 +58,9 @@ save_interval: 100
 eval_interval: 100
 eval_iters: 0
 log_interval: 1
+# Write source-progress.json at this interval and append source-progress.jsonl.
+# Checkpoint snapshots are always written; null falls back to save_interval.
+source_accounting_log_interval: 100
 distributed_timeout_minutes: 10
 
 # DATA BLEND
