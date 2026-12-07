@@ -18,6 +18,7 @@ from collections import Counter
 from pathlib import Path
 from unittest.mock import MagicMock
 
+import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
@@ -28,6 +29,47 @@ from megatron.bridge.data.datasets.gpt_sft import GPTSFTBlendDataset
 from megatron.bridge.data.packing import PackedSequenceSpecs
 from megatron.bridge.training.tokenizers.config import TokenizerConfig
 from megatron.bridge.training.tokenizers.tokenizer import build_tokenizer
+
+
+def test_prepacked_blend_preserves_masks_and_resume_order(tmp_path):
+    """Exercise the registered provider with stored masks and a single-source validation set."""
+    row = {"input_ids": [3, 4, 11, 5, 6, 11], "seq_start_id": [0, 3], "loss_mask": [0, 1, 0, 1, 1, 0]}
+    for name in ("a", "b", "v"):
+        pq.write_table(pa.Table.from_pylist([row, row]), tmp_path / f"{name}.parquet")
+
+    def src(name, weight):
+        return {"path": f"{name}.parquet", "weight": weight, "packs": 2}
+
+    cfg = GPTSFTDatasetConfig(
+        dataset_root=tmp_path,
+        seq_length=16,
+        dataloader_type="single",
+        prepacked_blends={"train": [src("a", 3), src("b", 1)], "valid": [src("v", 1)]},
+        enable_offline_packing=True,
+        offline_packing_specs=PackedSequenceSpecs(packed_sequence_size=16),
+        dataset_kwargs={"pad_to_max_length": True, "return_padding_mask": True},
+        do_test=False,
+    )
+
+    def build(size):
+        return builder_mod.gpt_sft_train_valid_test_datasets_provider(
+            [size, 4, 0], cfg, tokenizer=MagicMock(eos_id=11)
+        )
+
+    train, valid, test = build(12)
+    assert len(train) == 12 and len(valid) == 4 and test is None
+    assert Counter(train.dataset_index.tolist()) == {0: 9, 1: 3}
+    assert sorted(valid.dataset_sample_index[:2]) == [0, 1]
+    batch = train.collate_fn([train[3]])
+    assert batch["tokens"].shape == (1, 16)
+    assert batch["labels"][batch["loss_mask"].bool()].tolist() == [11, 6, 11]
+    assert batch["cu_seqlens_q"][0, :3].tolist() == [0, 2, 4]
+    extended, _, _ = build(20)
+    assert extended.dataset_index[4:12].tolist() == train.dataset_index[4:].tolist()
+    assert extended.dataset_sample_index[4:12].tolist() == train.dataset_sample_index[4:].tolist()
+    cfg.prepacked_blends["train"][0]["packs"] += 1
+    with pytest.raises(ValueError, match="expected 3 packed rows"):
+        build(12)
 
 
 @pytest.mark.parametrize("mkdir_error", [FileExistsError, FileNotFoundError])
