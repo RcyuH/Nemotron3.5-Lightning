@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from array import array
 from collections import deque
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import contextmanager
@@ -11,23 +10,25 @@ import multiprocessing
 import os
 import pickle
 
-from .adapters import build_document
+from .adapters import JsonLine, build_document
 from .errors import InvalidRecord, SampleFailure, failure
-from .masks import TokenDocument
+from .packing import compact_document
 
 logger = logging.getLogger(__name__)
 _tokenizer = None
 _template = None
+_hash_limit = 0
 
 
-def _initialize_worker(tokenizer_path: str, template: str):
+def _initialize_worker(tokenizer_path: str, template: str, hash_limit: int):
     from transformers import AutoTokenizer
 
-    global _tokenizer, _template
+    global _tokenizer, _template, _hash_limit
     _tokenizer = AutoTokenizer.from_pretrained(
         tokenizer_path, local_files_only=True, trust_remote_code=False, use_fast=True
     )
     _template = template
+    _hash_limit = hash_limit
 
 
 def _build(row, meta, location, source, tokenizer, template):
@@ -44,12 +45,19 @@ def _build(row, meta, location, source, tokenizer, template):
 
 def _worker(payload: bytes):
     row, meta, location, source = pickle.loads(payload)
+    # The parent preserves physical line pairing. Parse both rows before
+    # building the document so even an invalid sidecar keeps the text's ID.
+    if isinstance(row, JsonLine):
+        row = row.decode(skip_errors=True)
+    if isinstance(meta, JsonLine):
+        meta = meta.decode(skip_errors=True)
     doc = _build(row, meta, location, source, _tokenizer, _template)
     if isinstance(doc, SampleFailure):
         return doc
-    # Compact IPC/results waiting behind an earlier long document. Convert back
-    # to the existing list contract only when the parent consumes this result.
-    return doc.id, array("q", doc.input_ids), bytes(doc.token_mask), doc.provenance
+    try:
+        return compact_document(doc, hash_limit=_hash_limit)
+    except (TypeError, ValueError, OverflowError) as exc:
+        return failure(row, source, location, type(exc).__name__, str(exc))
 
 
 def _ordered_results(executor, payloads, *, max_count: int, max_bytes: int):
@@ -115,12 +123,7 @@ class DocumentBuilder:
             max_bytes=self.cfg.max_in_flight_bytes,
         )
         try:
-            for result in results:
-                if isinstance(result, SampleFailure):
-                    yield result
-                else:
-                    doc_id, ids, mask, provenance = result
-                    yield TokenDocument(doc_id, ids.tolist(), list(mask), provenance)
+            yield from results
         finally:
             results.close()
 
@@ -152,7 +155,7 @@ def document_builder(cfg, tokenizer, template):
             max_workers=cfg.num_workers,
             mp_context=multiprocessing.get_context("spawn"),
             initializer=_initialize_worker,
-            initargs=(str(cfg.output / "tokenizer"), template),
+            initargs=(str(cfg.output / "tokenizer"), template, cfg.sequence_length + 1),
         )
         try:
             yield DocumentBuilder(cfg, tokenizer, template, executor)

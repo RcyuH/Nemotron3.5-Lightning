@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+from array import array
 import hashlib
 import json
 import math
 import random
 from pathlib import Path
 
+import numpy as np
+from pydantic_core import to_json
 import pyarrow as pa
 import pyarrow.parquet as pq
 
@@ -132,28 +135,58 @@ class RollingPacker:
             self.finished = True
 
 
+def token_hashes(ids, mask) -> tuple[str, str]:
+    # Pydantic's native JSON encoder emits the same compact integer lists as
+    # digest_json. Keep the existing on-disk hashes and notebook validator.
+    ids_list = ids if isinstance(ids, list) else ids.tolist()
+    targets = mask[1:] if isinstance(mask, list) else list(memoryview(mask)[1:])
+    return hashlib.sha256(to_json(ids_list)).hexdigest(), hashlib.sha256(
+        to_json(targets)
+    ).hexdigest()
+
+
+def compact_document(doc: TokenDocument, *, hash_limit: int) -> TokenDocument:
+    if any(type(t) is not int or not 0 <= t < 2**31 for t in doc.input_ids):
+        raise ValueError("Token IDs must fit int32")
+    if any(m not in (0, 1) for m in doc.token_mask):
+        raise ValueError("Mask must be binary")
+    hashes = (
+        token_hashes(doc.input_ids, doc.token_mask)
+        if len(doc.input_ids) <= hash_limit
+        else None
+    )
+    return TokenDocument(
+        doc.id, array("i", doc.input_ids), bytes(doc.token_mask), doc.provenance, hashes
+    )
+
+
 def materialize(
-    documents: list[TokenDocument], cfg: PrepConfig, eos_id: int
+    documents: list[TokenDocument], cfg: PrepConfig, eos_id: int, *, arrow_buffers=False
 ) -> tuple[dict, dict]:
-    ids, masks, starts, entries = [], [], [], []
+    ids, masks, starts, entries = array("i"), bytearray(), [], []
     slots = 0
     for doc in documents:
         if len(doc.input_ids) != len(doc.token_mask) or len(doc.input_ids) < 2:
             raise ValueError("Invalid token document")
-        if any(type(t) is not int or not 0 <= t < 2**31 for t in doc.input_ids):
-            raise ValueError("Token IDs must fit int32")
-        if any(m not in (0, 1) for m in doc.token_mask):
-            raise ValueError("Mask must be binary")
+        # Workers already validated and compacted their buffers. Serial input
+        # takes the same path here, after drop/split decisions.
+        if not isinstance(doc.input_ids, array) or not isinstance(
+            doc.token_mask, bytes
+        ):
+            doc = compact_document(doc, hash_limit=cfg.sequence_length + 1)
+        token_hash, mask_hash = doc.packing_hashes or token_hashes(
+            doc.input_ids, doc.token_mask
+        )
         n = len(doc.input_ids)
         size = model_slots(doc, cfg.alignment)
         padding = size - (n - 1)
         start = len(ids)
         starts.append(start)
         ids.extend(doc.input_ids)
-        ids.extend([eos_id] * padding)
-        # Exactly one shift, within each document. Last stored position has no label.
-        shifted = doc.token_mask[1:] + [0] * (padding + 1)
-        masks.extend(shifted)
+        ids.extend(array("i", [eos_id]) * padding)
+        # Shift within the document and append a zero-loss boundary and padding.
+        masks.extend(memoryview(doc.token_mask)[1:])
+        masks.extend(bytes(padding + 1))
         entries.append(
             {
                 "id": doc.id,
@@ -162,21 +195,27 @@ def materialize(
                 "original_tokens": n,
                 "model_tokens": n - 1,
                 "alignment_padding": padding,
-                "supervised_tokens": sum(doc.token_mask[1:]),
-                "token_ids_sha256": digest_json(doc.input_ids),
-                "target_mask_sha256": digest_json(doc.token_mask[1:]),
+                "supervised_tokens": doc.token_mask.count(1, 1),
+                "token_ids_sha256": token_hash,
+                "target_mask_sha256": mask_hash,
                 "provenance": doc.provenance,
             }
         )
         slots += size
     if slots > cfg.sequence_length:
         raise ValueError("Packed row exceeds model sequence length")
-    row = {"input_ids": ids, "loss_mask": masks, "seq_start_id": starts}
+    row = {
+        "input_ids": np.asarray(ids) if arrow_buffers else ids.tolist(),
+        "loss_mask": np.frombuffer(masks, dtype=np.uint8)
+        if arrow_buffers
+        else list(masks),
+        "seq_start_id": starts,
+    }
     metadata = {
         "documents": entries,
         "model_slots": slots,
         "model_tokens": sum(e["model_tokens"] for e in entries),
-        "supervised_tokens": sum(masks),
+        "supervised_tokens": sum(e["supervised_tokens"] for e in entries),
         "stored_tokens": len(ids),
     }
     return row, metadata
@@ -213,7 +252,7 @@ class PackedWriter:
             self.sidecar = (self.directory / f"{stem}.provenance.jsonl").open(
                 "w", encoding="utf-8"
             )
-        row, meta = materialize(documents, self.cfg, self.eos_id)
+        row, meta = materialize(documents, self.cfg, self.eos_id, arrow_buffers=True)
         meta.update({"pack_index": self.total_packs, "shard_row": self.shard_rows})
         self.sidecar.write(json.dumps(meta, ensure_ascii=False) + "\n")
         self.rows.append(row)

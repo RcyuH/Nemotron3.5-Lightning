@@ -445,11 +445,15 @@ def prepare_source(
     db = sqlite3.connect(db_path)
     db.execute("CREATE TABLE ids (id TEXT PRIMARY KEY)")
 
+    pack_write_seconds = 0.0
+
     def flush(*, final=False):
-        nonlocal buffer, buffered_tokens
+        nonlocal buffer, buffered_tokens, pack_write_seconds
+        start_flush = time.monotonic()
         for docs in packer.drain(buffer, final=final):
             writer.write(docs)
         buffer, buffered_tokens = [], 0
+        pack_write_seconds += time.monotonic() - start_flush
 
     try:
         with (stage / "rejected_shards.jsonl").open("w", encoding="utf-8") as stream:
@@ -470,6 +474,7 @@ def prepare_source(
                     "carry_tokens": packer.pending_tokens,
                     "carry_docs": len(packer.pending),
                     "pressure_packs": packer.stats["packing_emitted_pressure"],
+                    "pack_write_s": round(pack_write_seconds, 1),
                     "missing_sidecars": len(skipped_shards),
                 },
             ) as progress,
@@ -477,7 +482,10 @@ def prepare_source(
             closing(
                 builder.documents(
                     input_rows(
-                        source, paths, skip_errors=cfg.sample_error_policy == "skip"
+                        source,
+                        paths,
+                        skip_errors=cfg.sample_error_policy == "skip",
+                        defer_json=cfg.num_workers > 1,
                     ),
                     source,
                 )
@@ -526,7 +534,7 @@ def prepare_source(
                         continue
                     for key in ("boundary_masked_tokens", "zero_offset_tokens"):
                         stats[key] += doc.provenance.get(key, 0)
-                    if len(doc.input_ids) < 2 or not any(doc.token_mask[1:]):
+                    if len(doc.input_ids) < 2 or 1 not in doc.token_mask[1:]:
                         stats["dropped_no_targets"] += 1
                         rejected.write(
                             json.dumps(
@@ -574,7 +582,7 @@ def prepare_source(
                         docs = iter([doc])
                     stats["accepted_records"] += 1
                     for part in docs:
-                        if not any(part.token_mask[1:]):
+                        if part is not doc and 1 not in part.token_mask[1:]:
                             raise ValueError(
                                 "Raw split unexpectedly produced no supervised targets"
                             )
@@ -590,7 +598,9 @@ def prepare_source(
                 finally:
                     progress.advance()
             flush(final=True)
+            close_started = time.monotonic()
             stats.update(writer.close())
+            pack_write_seconds += time.monotonic() - close_started
             stats.update(packer.stats)
         if not stats["output_documents"] and not source.allow_empty:
             if cfg.sample_error_policy == "skip" and (
@@ -606,12 +616,13 @@ def prepare_source(
                 )
         elapsed = time.monotonic() - started
         logger.info(
-            "Finished %s: %d documents, %d model tokens in %.1fs (%.0f tokens/s)",
+            "Finished %s: %d documents, %d model tokens in %.1fs (%.0f tokens/s), packing and writing %.1fs",
             source.name,
             stats["output_documents"],
             writer.model_tokens,
             elapsed,
             writer.model_tokens / max(elapsed, 1e-9),
+            pack_write_seconds,
         )
     finally:
         writer.close_shard()

@@ -94,6 +94,31 @@ def test_unicode_byte_spans_and_whole_text_tokenization(tokenizer):
         )
 
 
+@pytest.mark.parametrize("num_offsets", [40, 68])
+def test_mask_unsorted_unicode_offsets_against_character_oracle(num_offsets):
+    text = "đỏ👩‍💻 Á.\n"
+    policy = [True, True, False, False, False, True, False, True, False, True]
+    assert len(policy) == len(text)
+    byte_cursor = 0
+    spans = []
+    for char, loss in zip(text, policy):
+        end = byte_cursor + len(char.encode())
+        spans.append({"start": byte_cursor, "end": end, "loss": loss})
+        byte_cursor = end
+    offsets = [(a, b) for a in range(len(text) + 1) for b in range(a, len(text) + 1)]
+    offsets = ([(1, 2), (1, 2)] + offsets[::-1])[:num_offsets]
+
+    def tokenizer(*args, **kwargs):
+        return {"input_ids": list(range(len(offsets))), "offset_mapping": offsets}
+
+    _, mask, stats = tokenize_text(tokenizer, text, spans)
+    assert mask == [int(a < b and all(policy[a:b])) for a, b in offsets]
+    assert stats["boundary_masked_tokens"] == sum(
+        len(set(policy[a:b])) > 1 for a, b in offsets
+    )
+    assert stats["zero_offset_tokens"] == sum(a == b for a, b in offsets)
+
+
 def test_straddling_tokens_are_conservatively_masked():
     class MergedTokenizer:
         def __call__(self, *args, **kwargs):

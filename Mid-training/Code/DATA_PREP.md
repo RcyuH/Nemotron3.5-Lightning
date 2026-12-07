@@ -51,8 +51,10 @@ max_in_flight_bytes: 67108864  # 64 MiB of serialized inputs in submitted tasks
 ```
 
 `num_workers` defaults to 1 (the original in-process path). Values above 1 use
-spawned worker processes for tokenization, UTF-8 loss-mask construction and chat
-rendering. `max_in_flight` defaults to twice `num_workers`; it bounds submitted
+spawned worker processes for JSONL decoding, tokenization, loss masking, chat
+rendering and per-document token/mask checksums. Workers send 32-bit token IDs
+and one-byte masks. The parent retains these buffers through packing.
+`max_in_flight` defaults to twice `num_workers`; it bounds submitted
 documents whose results have not yet been consumed, including completed results
 waiting behind an earlier document. The byte budget defaults to 64 MiB. A single
 input larger than this budget runs alone; the reader may hold one lookahead input.
@@ -87,6 +89,22 @@ not change token IDs, masks, seeded packing or provenance. One slow document can
 temporarily block consumption of later results; the queue remains bounded.
 Each completed source logs elapsed processing time and packed model tokens/s
 (excluding the earlier input hashing phase) to stderr for tuning.
+
+On a 128-core, 512-GiB allocation, compare 32, 64 and 96 workers using the same
+representative shards, tokenizer, seed and packing settings. Use a fresh output
+directory per run. Size the input queue for at least two documents per worker
+and their typical serialized bytes (for example, 192 documents and 512 MiB at
+96 workers). If documents average 8 MiB as serialized inputs, that byte limit
+holds only about 64 documents. Track RSS for the entire job and swap as well
+as tokens/s. The best worker count can differ between text, CI and chat.
+
+The progress field `pack_write_s` shows cumulative seconds the parent spends
+forming packs, materializing buffers and writing shards. Compare its increase
+to wall time over a sustained interval after workers start. A high fraction
+at steady state points to packing/writing as a limit. When that fraction is low, use process CPU and disk utilization to distinguish
+input reads, worker startup, IPC and worker computation. On a shared filesystem, a same-data run with output
+on local SSD can isolate a slow write path. Parquet and provenance from each
+run can be compared directly with the same software versions and input paths.
 
 For a corpus around 50B tokens, first measure throughput, peak RAM and output disk
 usage on representative data. Use immutable, reasonably sized input partitions
