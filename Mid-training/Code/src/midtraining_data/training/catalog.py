@@ -129,7 +129,7 @@ def build_catalog(config: TrainConfig, *, verify: bool = True) -> dict:
         "tokenizer_files": hashes,
         "sources": sources,
         "train_pack_probabilities": probabilities,
-        "sampling": "with_replacement_input_token_weights_v1",
+        "sampling": f"{config.sampler}_input_token_weights_v1",
         "estimated_input_tokens": expected
         * config.global_batch_size
         * config.train_iters,

@@ -13,6 +13,9 @@ hf_config: ../../Data/checkpoints/lightning35-base
 train_iters: 1000
 global_batch_size: 64
 seed: 1234
+# source_epoch: shuffle each source; exhaust it before starting its next epoch.
+# with_replacement: legacy independent random pack draws.
+sampler: source_epoch
 
 # OPTIMIZER / SCHEDULER
 learning_rate: 5.0e-05

@@ -155,6 +155,8 @@ def plan_budget(
     token_basis: str = "input",
     sequence_length: int | None = None,
     data_parallel_size: int | None = None,
+    sampler: str = "with_replacement",
+    seed: int = 1234,
 ) -> dict:
     """Choose steps by expected token target, expected epoch cap, or explicit steps.
 
@@ -162,6 +164,9 @@ def plan_budget(
     of the iteration count that maximizes model quality.
     """
     _integer(batch_size, "global batch size", minimum=1)
+    if sampler not in ("with_replacement", "source_epoch"):
+        raise ValueError(f"Unknown sampler: {sampler}")
+    _integer(seed, "seed")
     if sum(x is not None for x in (target_tokens, max_epochs, train_iters)) != 1:
         raise ValueError("Choose exactly one of target_tokens, max_epochs, train_iters")
     if token_basis not in ("input", "supervised"):
@@ -213,9 +218,20 @@ def plan_budget(
         iterations = _integer(train_iters, "train_iters", minimum=1)
         criterion = "evaluate_requested_iterations"
     draws = iterations * batch_size
+    scheduled_counts = None
+    if sampler == "source_epoch":
+        # Same global source schedule as EpochBlendIndex; no pack permutations
+        # needed to count coverage. O(draws) CPU, O(number of sources) memory.
+        scheduled_counts = [0] * len(sources)
+        index = BlendIndex(sources, seed)
+        for i in range(draws):
+            source_id, _ = index.locate(i)
+            scheduled_counts[source_id] += 1
     results = []
     warnings = []
-    for source, probability, epoch_rate in zip(sources, probabilities, epoch_rates):
+    for source_id, (source, probability, epoch_rate) in enumerate(
+        zip(sources, probabilities, epoch_rates)
+    ):
         packs = source["packs"]
         expected_draws = draws * probability
         # P(a particular pack is seen) = 1 - (1 - p_source/N_source)^draws.
@@ -225,7 +241,7 @@ def plan_budget(
         epochs = iterations * epoch_rate
         if epochs > 1:
             warnings.append(
-                f"{source['name']}: {epochs:.3f} expected equivalent epochs (sampling with replacement)"
+                f"{source['name']}: {epochs:.3f} expected equivalent epochs ({sampler})"
             )
         results.append(
             dict(
@@ -242,9 +258,27 @@ def plan_budget(
                     else None
                 ),
                 equivalent_epochs=epochs,
-                expected_unique_packs=unique,
-                expected_pack_coverage_fraction=coverage,
-                expected_repeat_draws=max(0.0, expected_draws - unique),
+                expected_unique_packs=unique if scheduled_counts is None else None,
+                expected_pack_coverage_fraction=coverage
+                if scheduled_counts is None
+                else None,
+                expected_repeat_draws=max(0.0, expected_draws - unique)
+                if scheduled_counts is None
+                else None,
+                scheduled_pack_draws=scheduled_counts[source_id]
+                if scheduled_counts is not None
+                else None,
+                scheduled_equivalent_epochs=scheduled_counts[source_id] / packs
+                if scheduled_counts is not None
+                else None,
+                scheduled_unique_packs=min(scheduled_counts[source_id], packs)
+                if scheduled_counts is not None
+                else None,
+                scheduled_pack_coverage_fraction=min(
+                    scheduled_counts[source_id] / packs, 1.0
+                )
+                if scheduled_counts is not None
+                else None,
             )
         )
     limiting = [
@@ -252,6 +286,8 @@ def plan_budget(
     ]
     return dict(
         format="midtraining-budget-v1",
+        sampler=sampler,
+        seed=seed,
         criterion=criterion,
         train_iters=iterations,
         global_batch_size=batch_size,
@@ -283,8 +319,9 @@ def plan_budget(
         sources=results,
         warnings=warnings,
         assumptions=[
-            "Same with-replacement input-token-weighted sampler as training; estimates are expectations, not exact seeded totals.",
-            "Equivalent epochs = expected pack draws / available packs; one equivalent epoch does not ensure full coverage.",
+            "Token and equivalent_epochs estimates use input-token-weighted source probabilities; token totals are not exact seeded totals.",
+            "source_epoch: scheduled_* fields count the exact seeded source schedule; coverage is min(source draws / packs, 1). Source order and seed must match training.",
+            "with_replacement: coverage is an expectation; one equivalent epoch does not ensure full coverage.",
             "Input tokens exclude padding and follow packed model_tokens accounting. Supervised tokens follow loss_mask; MTP targets are not counted separately.",
             "Iterations count consumed global batches; skipped nonfinite updates still consume data. Successful optimizer updates can be fewer.",
             "This is budget sizing, not an estimate of the training duration that optimizes model quality.",
@@ -336,6 +373,12 @@ def main(argv: list[str] | None = None):
         "--token-basis", choices=["input", "supervised"], default="input"
     )
     parser.add_argument(
+        "--sampler",
+        choices=["with_replacement", "source_epoch"],
+        default="with_replacement",
+    )
+    parser.add_argument("--seed", type=int, default=1234)
+    parser.add_argument(
         "--data-parallel-size",
         type=int,
         help="Optional DP size, not total GPU count; checks batch divisibility",
@@ -367,6 +410,8 @@ def main(argv: list[str] | None = None):
             token_basis=args.token_basis,
             sequence_length=length,
             data_parallel_size=args.data_parallel_size,
+            sampler=args.sampler,
+            seed=args.seed,
         )
         if args.report:
             args.report.parent.mkdir(parents=True, exist_ok=True)
@@ -387,14 +432,29 @@ def main(argv: list[str] | None = None):
         f"{'Source':24} {'Weight':>9} {'Input tokens':>16} {'Eq. epochs':>12} {'Pack coverage':>15}"
     )
     for s in report["sources"]:
+        epochs = (
+            s["scheduled_equivalent_epochs"]
+            if args.sampler == "source_epoch"
+            else s["equivalent_epochs"]
+        )
+        coverage = (
+            s["scheduled_pack_coverage_fraction"]
+            if args.sampler == "source_epoch"
+            else s["expected_pack_coverage_fraction"]
+        )
         print(
-            f"{s['name']:24} {s['weight']:9g} {s['expected_input_tokens']:16,.0f} {s['equivalent_epochs']:12.3f} {s['expected_pack_coverage_fraction']:14.2%}"
+            f"{s['name']:24} {s['weight']:9g} {s['expected_input_tokens']:16,.0f} {epochs:12.3f} {coverage:14.2%}"
         )
     for warning in report["warnings"]:
         print(f"Note: {warning}")
-    print(
-        "Expected exposures with replacement; equivalent epochs do not guarantee complete coverage."
-    )
+    if args.sampler == "source_epoch":
+        print(
+            "Epochs/coverage follow the exact seeded source schedule; tokens and iteration targets remain expectations. Each source is exhausted before repeating."
+        )
+    else:
+        print(
+            "Expected exposures with replacement; equivalent epochs do not guarantee complete coverage."
+        )
     if args.report:
         print(f"Report: {args.report.resolve()}")
 

@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import bisect
 import hashlib
+import random
+from array import array
+from collections import OrderedDict
 from itertools import accumulate
 
 
@@ -41,10 +44,21 @@ class MixedPackedDataset:
     """Map-style blend compatible with Bridge's consumed-sample sampler."""
 
     def __init__(
-        self, datasets, sources: list[dict], length: int, seed: int, split: str
+        self,
+        datasets,
+        sources: list[dict],
+        length: int,
+        seed: int,
+        split: str,
+        sampler: str = "with_replacement",
     ):
         self.datasets = datasets
-        self.index = BlendIndex(sources, seed, split)
+        if sampler == "with_replacement":
+            self.index = BlendIndex(sources, seed, split)
+        elif sampler == "source_epoch":
+            self.index = EpochBlendIndex(sources, seed, length, split)
+        else:
+            raise ValueError(f"Unknown sampler: {sampler}")
         self.length = length
         if len(datasets) != len(sources) or any(
             len(ds) != source["packs"] for ds, source in zip(datasets, sources)
@@ -64,6 +78,51 @@ class MixedPackedDataset:
         if len(batch) != 1:
             raise ValueError("Packed mid-training requires micro_batch_size=1")
         return self.datasets[0].collate_fn(batch)
+
+
+class EpochBlendIndex(BlendIndex):
+    """Weighted source choices, shuffled packs without replacement per source.
+
+    The schedule is global, before DP sharding, and independent of worker call
+    order. Reconstructing it on resume gives the same source-local cursor.
+    Costs 12 bytes per global sample plus up to two uint64 permutations per source.
+    No token data or checkpoint-side sampler state is needed.
+    """
+
+    def __init__(self, sources, seed, length, split="train"):
+        super().__init__(sources, seed, split)
+        self.source_ids = array("I")
+        self.ordinals = array("Q")
+        self.counts = [0] * len(sources)
+        self.permutations = OrderedDict()
+        for index in range(length):
+            source, _ = super().locate(index)
+            self.source_ids.append(source)
+            self.ordinals.append(self.counts[source])
+            self.counts[source] += 1
+
+    def locate(self, index):
+        if not 0 <= index < len(self.source_ids):
+            raise IndexError(index)
+        source = self.source_ids[index]
+        epoch, offset = divmod(self.ordinals[index], self.sizes[source])
+        key = (source, epoch)
+        if key not in self.permutations:
+            seed = int.from_bytes(
+                hashlib.blake2b(
+                    self.key + f"source-epoch-v1:{source}:{epoch}".encode(),
+                    digest_size=16,
+                ).digest(),
+                "big",
+            )
+            permutation = array("Q", range(self.sizes[source]))
+            random.Random(seed).shuffle(permutation)
+            cached = [k for k in self.permutations if k[0] == source]
+            if len(cached) >= 2:
+                del self.permutations[cached[0]]
+            self.permutations[key] = permutation
+        self.permutations.move_to_end(key)
+        return source, self.permutations[key][offset]
 
 
 def packed_dataset_options(source: dict, seq_length: int, seed: int) -> dict:

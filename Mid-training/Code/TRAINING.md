@@ -143,6 +143,33 @@ hidden states của backbone. Routing của một token vẫn có thể thay đ�
 
 ## Tính iteration và epoch từ manifest sau packing
 
+Chọn sampler trong YAML train:
+
+```yaml
+sampler: source_epoch
+seed: 1234
+```
+
+`source_epoch` chọn source theo weight, sau đó đọc hết một permutation của source
+trước khi shuffle lại ở epoch tiếp theo. Source nhỏ có thể lặp trước source lớn;
+không có pack lặp trong cùng epoch của một source. Lần cuối epoch cũ có thể trùng
+lần đầu epoch mới. Cờ `with_replacement` giữ hành vi cũ. YAML tham khảo chọn
+`source_epoch`; YAML cũ không ghi cờ vẫn dùng `with_replacement`.
+
+Lịch source và cursor từng source được dựng theo global sample index trước DP
+sharding; đọc khác thứ tự giữa workers hoặc resume vẫn khớp. Bộ nhớ lịch khoảng
+12 byte/global sample, cộng cache tối đa hai permutation uint64 mỗi source
+(tối đa khoảng 16 byte/pack nguồn). Khởi tạo tốn O(tổng global samples); mỗi process
+dataset có lịch riêng. Token dữ liệu không được đưa vào lịch. Giữ seed, source order,
+data và weight cố định khi resume; đổi sampler phải dùng output run mới.
+
+Khi tính budget cho chế độ này, thêm `--sampler source_epoch --seed 1234`.
+Nguồn và thứ tự nguồn phải giống YAML training. Budget mô phỏng lịch chọn source
+trên CPU: các trường `scheduled_*` báo đúng lượt đọc, epoch và coverage theo seed;
+các trường `expected_*` về token vẫn là kỳ vọng theo độ dài pack trung bình.
+Coverage in ra trên terminal dùng lịch seed trong chế độ `source_epoch`.
+`--max-epochs` vẫn giới hạn **kỳ vọng**, lịch source ngẫu nhiên có thể lệch nhẹ.
+
 Chạy trên CPU, không cần weights, tokenizer hay GPU. Lệnh dùng cùng xác suất
 lấy mẫu với `BlendIndex` của training. Packing hiện xuất `manifest.json`; công cụ
 cũng nhận `.jsonl` (mỗi dòng là một source summary, hoặc một manifest hoàn chỉnh).
@@ -205,7 +232,7 @@ expected_pack_coverage_i = 1 - (1 - p_i / packs_i) ** (train_iters * global_batc
 ```
 
 Đây là sizing theo budget, không dự đoán số bước tối ưu về chất lượng model.
-Sampler có hoàn lại: một epoch tương đương thường chỉ đọc khoảng 63% pack duy nhất
+Với `with_replacement`, một epoch tương đương thường chỉ đọc khoảng 63% pack duy nhất
 khi số pack lớn. Token lặp lại vẫn tính vào budget. Các số liệu là kỳ vọng;
 seed và chiều dài từng pack tạo sai khác trong run thực tế. Iteration bị bỏ update
 do NaN vẫn tiêu thụ batch, nên successful optimizer steps có thể ít hơn `train_iters`.
@@ -241,7 +268,7 @@ vẫn dùng được nếu chia hết cho alignment yêu cầu.
 
 `weight` là tỷ lệ **input tokens không gồm padding**, không phải tỷ lệ packs hay
 supervised tokens. Với nguồn i, sampling probability tỷ lệ với
-`weight_i / mean_input_tokens_per_pack_i`. Lấy mẫu có hoàn lại, tỷ lệ đúng theo kỳ vọng;
+`weight_i / mean_input_tokens_per_pack_i`. Tỷ lệ source đúng theo kỳ vọng ở cả hai sampler;
 nguồn nhỏ có thể bị lặp nhiều lần. Plan báo cả estimated input/supervised tokens và
 fixed token slots; đây không phải cam kết số token duy nhất.
 
@@ -265,7 +292,8 @@ Mỗi snapshot có `samples_seen` chính xác theo từng source, `estimated_tok
 `estimated_epochs = tokens_seen / unique_tokens`, tổng token, source token share và
 `skipped_train_samples`. Token là ước lượng theo `model_tokens / packs` của manifest;
 đếm sample/source thì deterministic và không bị ảnh hưởng bởi DataLoader workers.
-Vì sampler có hoàn lại, `samples_seen` là số lần chọn pack, không phải số pack duy nhất.
+`samples_seen` là số lần chọn pack. Với `source_epoch`, số pack duy nhất đã đọc là
+`min(samples_seen, packs)`; với `with_replacement` có thể lặp ngay từ lượt đầu.
 
 Resume bình thường **không đọc lại từ đầu**: checkpoint khôi phục
 `consumed_train_samples`, hash sampler tiếp tục từ global sample index kế tiếp, còn

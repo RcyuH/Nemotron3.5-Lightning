@@ -184,6 +184,7 @@ def build_recipe(
         seq_length=length,
         sources=catalog["sources"],
         seed=config.seed,
+        sampler=config.sampler,
         num_workers=config.num_workers,
         persistent_workers=config.persistent_workers and config.num_workers > 0,
         pin_memory=config.pin_memory,

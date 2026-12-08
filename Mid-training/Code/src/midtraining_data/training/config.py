@@ -69,6 +69,7 @@ class TrainConfig(StrictModel):
     mtp_loss_scaling_factor: float = Field(default=0.1, ge=0, allow_inf_nan=False)
     parallel: Parallelism = Field(default_factory=Parallelism)
     seed: int = Field(default=1234, ge=0)
+    sampler: Literal["with_replacement", "source_epoch"] = "with_replacement"
     num_workers: int = Field(default=2, ge=0)
     save_interval: int = Field(default=100, ge=1)
     eval_interval: int = Field(default=100, ge=1)

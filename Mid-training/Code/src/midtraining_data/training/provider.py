@@ -14,6 +14,7 @@ class MidtrainingDatasetProvider(DatasetProvider):
     seq_length: int = 8192
     sources: list[dict] = field(default_factory=list)
     seed: int = 1234
+    sampler: str = "with_replacement"
     enable_offline_packing: bool = True
     offline_packing_specs: PackedSequenceSpecs | None = None
     dataset_kwargs: dict = field(
@@ -44,6 +45,8 @@ class MidtrainingDatasetProvider(DatasetProvider):
                 for s in sources
             ]
             outputs.append(
-                MixedPackedDataset(datasets, sources, length, self.seed, split)
+                MixedPackedDataset(
+                    datasets, sources, length, self.seed, split, self.sampler
+                )
             )
         return outputs[0], outputs[1], None

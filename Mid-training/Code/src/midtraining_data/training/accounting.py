@@ -1,13 +1,13 @@
 """Persistent per-source exposure accounting for deterministic mixed training.
 
-The training blend samples packed rows with replacement.  Therefore a source does
-not have a conventional dataloader epoch.  This module reports the exact number
-of global samples selected from each source and estimates input tokens and
-"epochs" (tokens seen / unique source tokens) from the immutable packed-source
-statistics in the catalog.
+Both samplers use the same weighted source choices. Within a source, rows are
+either sampled with replacement or shuffled once per source epoch. This module
+reports the exact number of global samples selected from each source and
+estimates input tokens and "epochs" (tokens seen / unique source tokens) from
+the immutable packed-source statistics in the catalog.
 
-The accounting is reconstructed from the same stateless ``BlendIndex`` used by
-the dataset.  It does not observe dataloader worker processes, so worker
+The accounting is reconstructed from the same stateless ``BlendIndex`` source
+choices used by both dataset samplers. It does not observe worker processes, so
 prefetching cannot corrupt the counters.
 """
 
