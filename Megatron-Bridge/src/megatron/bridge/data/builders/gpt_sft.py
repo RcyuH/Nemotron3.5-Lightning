@@ -224,6 +224,9 @@ class GPTSFTDatasetConfig(DataloaderConfig):
 
     seq_length: int
     dataset_root: str | Path | None = None
+    # Already packed Parquet sources, keyed by split. Each source specifies a
+    # path (relative to dataset_root or absolute), pack count and sampling weight.
+    prepacked_blends: dict[str, list[dict[str, Any]]] | None = None
     per_split_data_source_manifest_path: str | Path | None = None
     hf_dataset: HFDatasetSourceConfig | None = None
     hf_validation_dataset: HFDatasetSourceConfig | None = None
@@ -249,6 +252,13 @@ class GPTSFTDatasetConfig(DataloaderConfig):
         has_local_source = self.dataset_root is not None
         has_blend_source = self.per_split_data_source_manifest_path is not None
         has_hf_source = self.hf_dataset is not None
+        if self.prepacked_blends is not None:
+            if not (has_local_source and self.enable_offline_packing and self.offline_packing_specs):
+                raise ValueError("prepacked_blends requires dataset_root and offline packing specs")
+            if self.offline_packing_specs.pad_cu_seqlens:
+                raise ValueError("prepacked_blends currently supports variable cu_seqlens only")
+            if not self.prepacked_blends.get("train"):
+                raise ValueError("prepacked_blends requires at least one training source")
         if sum((has_local_source, has_blend_source, has_hf_source)) != 1:
             raise ValueError(
                 "Exactly one text-only SFT source must be set: dataset_root, "
@@ -834,7 +844,7 @@ class GPTSFTDatasetBuilder:
         - packed data files already exist (parquet or legacy .npy), unless
           ``hf_rewrite`` requested regeneration
         """
-        if self.packed_sequence_size <= 0:
+        if self.packed_sequence_size <= 0 or self.config.prepacked_blends is not None:
             return
 
         if self._rewrite_packed_data:
@@ -944,7 +954,7 @@ class GPTSFTDatasetBuilder:
         else:
             Path(path_str).unlink(missing_ok=True)
 
-    def build(self) -> list[Optional[Any]]:
+    def build(self, *, sample_counts: list[int] | None = None) -> list[Optional[Any]]:
         """Build train, validation, and test datasets.
 
         This method creates the necessary datasets based on the configuration.
@@ -956,6 +966,16 @@ class GPTSFTDatasetBuilder:
             Elements can be None if the corresponding data file doesn't exist
             or if dataset building is skipped for the split.
         """
+        if self.config.prepacked_blends is not None:
+            # The epoch-based loader passes zero placeholders to request the finite corpus.
+            counts = sample_counts if sample_counts and any(sample_counts) else [self.max_train_samples, None, None]
+            return [
+                self._build_prepacked_blend(split, size) if enabled and size != 0 else None
+                for split, size, enabled in zip(
+                    ("train", "valid", "test"), counts, (True, self.do_validation, self.do_test)
+                )
+            ]
+
         # Dataset-root resolution runs on every rank. Wait for those mkdir calls to
         # finish before rank 0 materializes files in the shared root.
         if torch.distributed.is_initialized():
@@ -971,6 +991,32 @@ class GPTSFTDatasetBuilder:
         # This needs to be called on all ranks
         datasets: list[Optional[Any]] = self._build_datasets()
         return datasets
+
+    def _build_prepacked_blend(self, split: str, size: int | None) -> GPTSFTBlendDataset:
+        sources = self.config.prepacked_blends.get(split, [])
+        if not sources:
+            raise ValueError(f"No prepacked sources configured for {split}")
+        datasets = []
+        for source in sources:
+            path = self.dataset_root / source["path"]
+            if not is_packed_parquet_spec(path):
+                raise ValueError(f"Expected a packed Parquet source: {path}")
+            dataset = build_gpt_sft_split(
+                path,
+                tokenizer=self.tokenizer,
+                seq_length=self.seq_length,
+                seed=self.seed,
+                memmap_workers=self.memmap_workers,
+                packed_sequence_size=self.packed_sequence_size,
+                pad_seq_to_mult=self._pad_seq_to_mult,
+                dataset_kwargs=self.dataset_kwargs,
+            )
+            if dataset is None:
+                raise FileNotFoundError(f"Missing prepacked Parquet source: {path}")
+            if len(dataset) != source["packs"]:
+                raise ValueError(f"{path}: expected {source['packs']} packed rows, found {len(dataset)}")
+            datasets.append(dataset)
+        return GPTSFTBlendDataset(datasets, [source["weight"] for source in sources], size=size, seed=self.seed)
 
     def _build_datasets(self) -> list[Optional[Any]]:
         """Internal method to build all datasets.
@@ -1174,10 +1220,18 @@ def gpt_sft_train_valid_test_datasets_provider(
     pg_collection: ProcessGroupCollection | None = None,
 ) -> tuple[Any | None, Any | None, Any | None]:
     """Build text-only SFT datasets through the canonical runtime builder."""
-    del train_val_test_num_samples, pg_collection
+    del pg_collection
     if tokenizer is None:
         raise ValueError("GPTSFTDatasetBuilder requires an initialized tokenizer.")
-    return tuple(GPTSFTDatasetBuilder(config=dataset_config, tokenizer=tokenizer).build())
+    builder = GPTSFTDatasetBuilder(config=dataset_config, tokenizer=tokenizer)
+    if dataset_config.prepacked_blends is None:
+        return tuple(builder.build())
+    datasets = builder.build(sample_counts=train_val_test_num_samples)
+    if get_rank_safe() == 0 and datasets[0] is not None:
+        # A runtime-only reference for callbacks. Dataclass serialization
+        # excludes it from the run configuration and checkpoints.
+        dataset_config._train_source_index = datasets[0].dataset_index
+    return tuple(datasets)
 
 
 # =============================================================================

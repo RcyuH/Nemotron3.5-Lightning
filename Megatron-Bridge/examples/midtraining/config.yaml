@@ -1,0 +1,59 @@
+# Paths are relative to this YAML. On the cluster set these to shared filesystem paths.
+hf_config: ../../../Mid-training/Data/checkpoints/lightning35-base
+pretrained_checkpoint: ../../../Mid-training/Data/checkpoints/lightning35-base
+output: ../../../runs/midtraining-bridge-v1
+freeze_router: false  # true freezes only MoE routers with Bridge's freeze_moe_router hook
+
+data:
+  manifest: ../../../Mid-training/Data/prepared/pilot-256k-v1/manifest.json
+  # Relative input-token weights. A source can override manifest with its own path.
+  sources:
+    - {source: issue_pr, weight: 20}
+    - {source: repository, weight: 10}
+    - {source: diff_multi_file, weight: 0.75}
+    - {source: diff_evolution, weight: 0.75}
+
+# Overrides of nemotron_3_5_lightning_pretrain_config(). Sequence length comes from the packs.
+bridge:
+  model:
+    tensor_model_parallel_size: 2
+    pipeline_model_parallel_size: 2
+    context_parallel_size: 2  # pilot alignment is 4; for CP4 use packs aligned to 8
+    expert_model_parallel_size: 8
+    expert_tensor_parallel_size: 1
+    sequence_parallel: true
+    calculate_per_token_loss: true
+    cuda_graph_impl: none
+    recompute_granularity: full
+    recompute_method: uniform
+    recompute_num_layers: 1
+    recompute_modules: null
+    mtp_loss_scaling_factor: 0.1
+  ddp:
+    average_in_collective: false
+  train:
+    train_iters: 1000
+    global_batch_size: 64
+    micro_batch_size: 1
+    skip_nonfinite_loss_and_grad: false
+  optimizer:
+    lr: 5.0e-5
+    min_lr: 5.0e-5
+    weight_decay: 0.1
+  scheduler:
+    lr_decay_style: constant
+    lr_warmup_iters: 50
+    start_weight_decay: 0.1
+    end_weight_decay: 0.1
+  rng:
+    seed: 1234
+  checkpoint:
+    save_interval: 100
+    dist_ckpt_strictness: raise_unexpected
+  validation:
+    eval_iters: 0
+    eval_interval: 100
+  logger:
+    log_interval: 1
+  dist:
+    distributed_timeout_minutes: 10

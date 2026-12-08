@@ -780,8 +780,8 @@ class GPTSFTBlendDataset(Dataset):
         size: int | None = None,
         seed: int = 1234,
     ) -> None:
-        if len(datasets) < 2:
-            raise ValueError("A GPT SFT blend requires at least two datasets.")
+        if not datasets:
+            raise ValueError("A GPT SFT blend requires at least one dataset.")
         if len(datasets) >= np.iinfo(np.int16).max:
             raise ValueError("GPT SFT blends support fewer than 32767 sources.")
         if any(len(dataset) <= 0 for dataset in datasets):
