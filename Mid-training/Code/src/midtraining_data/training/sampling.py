@@ -2,10 +2,22 @@ from __future__ import annotations
 
 import bisect
 import hashlib
+import logging
 import random
 from array import array
 from collections import OrderedDict
 from itertools import accumulate
+
+logger = logging.getLogger(__name__)
+
+# Transformer Engine's THD context-parallel kernels (thd_get_partitioned_indices
+# and the CP attention corrections) copy cu_seqlens into CUDA dynamic shared
+# memory: 4 bytes per boundary against the default 48 KiB limit, i.e. at most
+# 12288 boundaries. Bridge emits documents + 1 boundaries, plus one more for
+# tail padding. A larger pack fails the kernel launch on every CP rank with
+# "CUDA Error: invalid argument". Keep a small margin below 12286.
+MAX_PACK_DOCUMENTS = 12000
+MAX_REPLACEMENT_ATTEMPTS = 32
 
 
 class BlendIndex:
@@ -51,8 +63,12 @@ class MixedPackedDataset:
         seed: int,
         split: str,
         sampler: str = "with_replacement",
+        max_documents: int | None = MAX_PACK_DOCUMENTS,
     ):
         self.datasets = datasets
+        self.max_documents = max_documents
+        self.names = [str(s.get("name", i)) for i, s in enumerate(sources)]
+        self.skipped = set()
         if sampler == "with_replacement":
             self.index = BlendIndex(sources, seed, split)
         elif sampler == "source_epoch":
@@ -72,7 +88,54 @@ class MixedPackedDataset:
         if not 0 <= index < self.length:
             raise IndexError(index)
         source, row = self.index.locate(index)
-        return self.datasets[source][row]
+        item = self.datasets[source][row]
+        attempt = 0
+        while self.oversized(item):
+            self.report_skip(source, row, item)
+            attempt += 1
+            if attempt > MAX_REPLACEMENT_ATTEMPTS:
+                raise RuntimeError(
+                    f"Source {self.names[source]!r}: no pack with at most "
+                    f"{self.max_documents} documents after {MAX_REPLACEMENT_ATTEMPTS} "
+                    "replacement draws; re-pack it with fewer documents per pack "
+                    "or remove it from this blend"
+                )
+            row = self.replacement_row(source, index, attempt)
+            item = self.datasets[source][row]
+        return item
+
+    def oversized(self, item) -> bool:
+        """True when a pack has more documents than TE's CP kernels can take."""
+        if self.max_documents is None or not isinstance(item, dict):
+            return False
+        boundaries = item.get("seq_boundaries")
+        return boundaries is not None and len(boundaries) - 1 > self.max_documents
+
+    def replacement_row(self, source: int, index: int, attempt: int) -> int:
+        """Stateless substitute in the SAME source, so source exposure is unchanged.
+
+        Depends only on (seed, split, global index, attempt): identical across
+        dataloader workers, data-parallel ranks and resumed runs.
+        """
+        digest = hashlib.blake2b(
+            self.index.key + f"oversized-pack-v1:{index}:{attempt}".encode(),
+            digest_size=16,
+        ).digest()
+        return int.from_bytes(digest, "big") % self.index.sizes[source]
+
+    def report_skip(self, source: int, row: int, item) -> None:
+        if (source, row) in self.skipped:
+            return
+        self.skipped.add((source, row))
+        logger.warning(
+            "Skipping pack %d of source %r: %d documents exceed the limit of %d "
+            "for Transformer Engine context parallelism; drawing another pack "
+            "from the same source",
+            row,
+            self.names[source],
+            len(item["seq_boundaries"]) - 1,
+            self.max_documents,
+        )
 
     def collate_fn(self, batch):
         if len(batch) != 1:

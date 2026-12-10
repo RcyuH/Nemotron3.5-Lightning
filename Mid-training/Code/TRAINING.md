@@ -279,6 +279,22 @@ versions, optimizer và toàn bộ schedule. Native optimizer/RNG/scheduler stat
 `training-contract.json` kiểm tra các điều kiện này và lock chống hai job ghi cùng run.
 Không hỗ trợ elastic resize hoặc đổi lịch LR giữa chừng trong phiên bản này.
 
+### Pack có quá nhiều document khi dùng context parallel
+
+Các kernel THD context-parallel của Transformer Engine copy `cu_seqlens` vào
+CUDA shared memory (4 byte mỗi boundary, giới hạn mặc định 48 KiB, tức 12288
+boundary). Pack có nhiều document hơn mức đó làm mọi rank trong nhóm CP dừng với
+`thd_get_partitioned_indices: CUDA Error: invalid argument`.
+
+`MixedPackedDataset` vì vậy bỏ qua pack có hơn `MAX_PACK_DOCUMENTS` (12000)
+document và lấy pack khác **trong cùng source**. Pack thay thế chỉ phụ thuộc
+seed, split, global index và số lần thử, nên giống nhau giữa các worker, các
+rank và khi resume; tỷ lệ source và source accounting không đổi. Mỗi pack bị bỏ
+được log một lần ở mức WARNING. Nếu một source không còn pack hợp lệ sau 32 lần
+thử, training dừng với lỗi nêu tên source: khi đó cần pack lại source đó với ít
+document hơn mỗi pack. Kiểm tra trước bằng `max_samples_per_bin` trong
+`<source>/packing_metadata.json`.
+
 ### Theo dõi source và resume không trùng
 
 Launcher luôn gắn `SourceAccountingCallback` vào Bridge. Callback dùng đúng

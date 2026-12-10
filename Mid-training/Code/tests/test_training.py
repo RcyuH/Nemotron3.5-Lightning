@@ -109,6 +109,63 @@ def test_blend_preserves_samples_and_checks_rows():
         )
 
 
+def test_blend_skips_packs_with_too_many_documents(caplog):
+    class Dataset:
+        """Even rows hold 5 documents, odd rows hold 2."""
+
+        def __init__(self, oversized=lambda i: i % 2 == 0):
+            self.oversized = oversized
+
+        def __len__(self):
+            return 100
+
+        def __getitem__(self, i):
+            documents = 5 if self.oversized(i) else 2
+            return {"row": i, "seq_boundaries": list(range(documents + 1))}
+
+        def collate_fn(self, batch):
+            return batch
+
+    data = [dict(s, name=n) for s, n in zip(sources(), ("short", "long"))]
+    datasets = [Dataset(), Dataset()]
+    mixed = MixedPackedDataset(datasets, data, 200, 1, "train", max_documents=4)
+    replaced = 0
+    with caplog.at_level("WARNING"):
+        for i in range(200):
+            source, row = mixed.index.locate(i)
+            item = mixed[i]
+            assert len(item["seq_boundaries"]) - 1 <= 4
+            if row % 2:
+                assert item == datasets[source][row]
+            else:
+                replaced += 1
+                # The substitute stays in the scheduled source's row range.
+                assert item["row"] % 2 == 1
+    assert replaced
+    assert "Skipping pack" in caplog.text
+    # Same substitutes for another worker/rank and after resume.
+    again = MixedPackedDataset(datasets, data, 200, 1, "train", max_documents=4)
+    assert [again[i] for i in range(199, -1, -1)] == [
+        mixed[i] for i in range(199, -1, -1)
+    ]
+    # Exactly at the limit is kept; None disables the guard.
+    exact = MixedPackedDataset(datasets, data, 200, 1, "train", max_documents=5)
+    unlimited = MixedPackedDataset(datasets, data, 200, 1, "train", max_documents=None)
+    for i in range(200):
+        source, row = mixed.index.locate(i)
+        assert exact[i] == unlimited[i] == datasets[source][row]
+    hopeless = MixedPackedDataset(
+        [Dataset(lambda i: True), Dataset(lambda i: True)],
+        data,
+        200,
+        1,
+        "train",
+        max_documents=4,
+    )
+    with pytest.raises(RuntimeError, match="re-pack"):
+        hopeless[0]
+
+
 def test_checkpoint_contract(tmp_path):
     output = tmp_path / "run"
     expected = {"seed": 42, "sources": ["a"]}
