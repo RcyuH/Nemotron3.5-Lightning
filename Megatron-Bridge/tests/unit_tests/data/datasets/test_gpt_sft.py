@@ -113,6 +113,75 @@ def test_gpt_sft_blend_marks_negative_index_as_lossless_padding():
     assert blend.collate_fn([sample]) == {"batch": [sample]}
 
 
+class _TinyPackedSource(_TinySFTSource):
+    """Packed source whose even rows hold five sequences and odd rows hold two."""
+
+    def __init__(self, name, size, oversized=lambda index: index % 2 == 0):
+        super().__init__(name, size)
+        self.oversized = oversized
+
+    def __getitem__(self, index):
+        sequences = 5 if self.oversized(index) else 2
+        return {
+            "input_ids": list(range(sequences)),
+            "loss_mask": [1] * sequences,
+            "seq_boundaries": list(range(sequences + 1)),
+            "metadata": {"source": self.name, "index": index},
+        }
+
+
+def test_gpt_sft_blend_replaces_rows_with_too_many_packed_sequences(caplog):
+    sources = [_TinyPackedSource("a", 8), _TinyPackedSource("b", 8)]
+    blend = GPTSFTBlendDataset(sources, [1.0, 1.0], size=48, seed=5, max_packed_sequences=4)
+
+    replaced = 0
+    with caplog.at_level("WARNING"):
+        rows = [blend[index] for index in range(len(blend))]
+    for index, row in enumerate(rows):
+        scheduled_source = sources[int(blend.dataset_index[index])]
+        scheduled_row = int(blend.dataset_sample_index[index])
+        assert len(row["seq_boundaries"]) - 1 <= 4
+        # The replacement never leaves the scheduled source.
+        assert row["metadata"]["source"] == scheduled_source.name
+        if scheduled_row % 2:
+            assert row["metadata"]["index"] == scheduled_row
+        else:
+            replaced += 1
+            assert row["metadata"]["index"] % 2 == 1
+
+    assert replaced
+    assert "Skipping packed row" in caplog.text
+    # Another worker, rank or resumed run draws the same replacements in any order.
+    again = GPTSFTBlendDataset(sources, [1.0, 1.0], size=48, seed=5, max_packed_sequences=4)
+    assert [again[index] for index in reversed(range(48))] == list(reversed(rows))
+
+
+def test_gpt_sft_blend_sequence_limit_is_inclusive_and_optional():
+    sources = [_TinyPackedSource("a", 8), _TinyPackedSource("b", 8)]
+    exact = GPTSFTBlendDataset(sources, [1.0, 1.0], size=16, seed=5, max_packed_sequences=5)
+    unlimited = GPTSFTBlendDataset(sources, [1.0, 1.0], size=16, seed=5, max_packed_sequences=None)
+
+    for index in range(16):
+        scheduled = sources[int(exact.dataset_index[index])][int(exact.dataset_sample_index[index])]
+        assert exact[index] == unlimited[index] == scheduled
+
+    with pytest.raises(ValueError, match="max_packed_sequences"):
+        GPTSFTBlendDataset(sources, [1.0, 1.0], max_packed_sequences=0)
+
+
+def test_gpt_sft_blend_fails_when_a_source_has_only_oversized_rows():
+    always = lambda index: True  # noqa: E731
+    blend = GPTSFTBlendDataset(
+        [_TinyPackedSource("a", 4, always), _TinyPackedSource("b", 4, always)],
+        [1.0, 1.0],
+        seed=5,
+        max_packed_sequences=4,
+    )
+
+    with pytest.raises(RuntimeError, match="Re-pack"):
+        blend[0]
+
+
 @pytest.mark.unit
 def test_import_preserves_tokenizers_fork_safety():
     """Importing the SFT dataset must not enable tokenizer parallelism across a fork."""

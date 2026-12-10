@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import hashlib
 import json
 import logging
 import math
@@ -53,6 +54,15 @@ DEFAULT_NEMO_MODELS_CACHE = NEMO_CACHE_HOME / "models"
 NEMO_MODELS_CACHE = Path(os.getenv("NEMO_MODELS_CACHE", DEFAULT_NEMO_MODELS_CACHE))
 
 logger = logging.getLogger(__name__)
+
+# Transformer Engine's THD context-parallel kernels (thd_get_partitioned_indices and the
+# CP attention corrections) copy cu_seqlens into CUDA dynamic shared memory: 4 bytes per
+# boundary against the default 48 KiB limit, i.e. at most 12288 boundaries. A packed row
+# emits sequences + 1 boundaries, plus one more for tail padding. Beyond that the kernel
+# launch fails on every CP rank with "CUDA Error: invalid argument". Keep a small margin
+# below the exact bound of 12286 sequences.
+MAX_PACKED_SEQUENCES_PER_ROW = 12000
+_MAX_OVERSIZED_ROW_REPLACEMENTS = 32
 
 # hack to avoid the "not enough disk space" error in some slurm cluster
 datasets.builder.has_sufficient_disk_space = lambda needed_bytes, directory=".": True
@@ -770,6 +780,11 @@ class GPTSFTBlendDataset(Dataset):
         size: Number of rows exposed by the blend. Defaults to the sum of the
             source lengths.
         seed: Seed for deterministic source-local shuffling.
+        max_packed_sequences: Largest number of packed sequences a row may hold.
+            A packed row above it is replaced by another row of the same source,
+            chosen deterministically from the seed, the source, the blend index
+            and the attempt. ``None`` disables the check. Rows without
+            ``seq_boundaries`` are never replaced.
     """
 
     def __init__(
@@ -779,9 +794,12 @@ class GPTSFTBlendDataset(Dataset):
         *,
         size: int | None = None,
         seed: int = 1234,
+        max_packed_sequences: int | None = MAX_PACKED_SEQUENCES_PER_ROW,
     ) -> None:
         if not datasets:
             raise ValueError("A GPT SFT blend requires at least one dataset.")
+        if max_packed_sequences is not None and max_packed_sequences < 1:
+            raise ValueError("GPT SFT blend max_packed_sequences must be positive or None.")
         if len(datasets) >= np.iinfo(np.int16).max:
             raise ValueError("GPT SFT blends support fewer than 32767 sources.")
         if any(len(dataset) <= 0 for dataset in datasets):
@@ -811,6 +829,8 @@ class GPTSFTBlendDataset(Dataset):
         self.weights = normalized_weights.tolist()
         self.size = int(resolved_size)
         self.seed = seed
+        self.max_packed_sequences = max_packed_sequences
+        self._reported_oversized_rows: set[tuple[int, int]] = set()
         self.tokenizer = self.datasets[0].tokenizer
         self.pad_seq_length_to_mult = self.datasets[0].pad_seq_length_to_mult
         self.dataset_index, self.dataset_sample_index = self._build_indices()
@@ -828,7 +848,7 @@ class GPTSFTBlendDataset(Dataset):
         mapping_idx = idx % self.size
         dataset_id = int(self.dataset_index[mapping_idx])
         dataset_sample_id = int(self.dataset_sample_index[mapping_idx])
-        sample = self.datasets[dataset_id][dataset_sample_id]
+        sample = self._row_within_sequence_limit(dataset_id, dataset_sample_id, mapping_idx)
         if not is_padding_sample:
             return sample
 
@@ -841,6 +861,56 @@ class GPTSFTBlendDataset(Dataset):
     def collate_fn(self, batch: list[dict[str, Any]]) -> dict[str, Any]:
         """Collate blended samples with the common source collator."""
         return self.datasets[0].collate_fn(batch)
+
+    def _packed_sequence_count(self, sample: Any) -> int | None:
+        """Return the number of packed sequences in a row, or None for unpacked rows."""
+        if not isinstance(sample, Mapping):
+            return None
+        boundaries = sample.get("seq_boundaries")
+        return None if boundaries is None else len(boundaries) - 1
+
+    def _is_oversized(self, sample: Any) -> bool:
+        """Return whether a packed row holds more sequences than the blend allows."""
+        if self.max_packed_sequences is None:
+            return False
+        count = self._packed_sequence_count(sample)
+        return count is not None and count > self.max_packed_sequences
+
+    def _row_within_sequence_limit(self, dataset_id: int, dataset_sample_id: int, mapping_idx: int) -> dict[str, Any]:
+        """Load a source row, replacing rows with too many packed sequences.
+
+        The replacement stays in the same source, so the source schedule is unchanged.
+        It depends only on the seed, the source, the blend index and the attempt, so it
+        is identical across dataloader workers, ranks and resumed runs.
+        """
+        dataset = self.datasets[dataset_id]
+        sample = dataset[dataset_sample_id]
+        attempt = 0
+        while self._is_oversized(sample):
+            if (dataset_id, dataset_sample_id) not in self._reported_oversized_rows:
+                self._reported_oversized_rows.add((dataset_id, dataset_sample_id))
+                logger.warning(
+                    "Skipping packed row %d of blend source %d: %d sequences exceed the limit of %d for "
+                    "Transformer Engine context parallelism; drawing another row from the same source.",
+                    dataset_sample_id,
+                    dataset_id,
+                    self._packed_sequence_count(sample),
+                    self.max_packed_sequences,
+                )
+            attempt += 1
+            if attempt > _MAX_OVERSIZED_ROW_REPLACEMENTS:
+                raise RuntimeError(
+                    f"GPT SFT blend source {dataset_id} has no packed row with at most "
+                    f"{self.max_packed_sequences} sequences after {_MAX_OVERSIZED_ROW_REPLACEMENTS} "
+                    "replacement draws. Re-pack it with fewer sequences per row or remove it from the blend."
+                )
+            digest = hashlib.blake2b(
+                f"gpt-sft-blend-oversized-v1:{self.seed}:{dataset_id}:{mapping_idx}:{attempt}".encode(),
+                digest_size=16,
+            ).digest()
+            dataset_sample_id = int.from_bytes(digest, "big") % len(dataset)
+            sample = dataset[dataset_sample_id]
+        return sample
 
     def _build_indices(self) -> tuple[np.ndarray, np.ndarray]:
         """Build deterministic source and source-local sample mappings."""
